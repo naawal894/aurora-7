@@ -25,6 +25,8 @@ char *sys_sbrk(int, int);
 int pause(int);
 int uptime(void);
 int sync(void);
+int ship_register(int role, int priority);
+int ship_snapshot(struct aurora_snapshot *snapshot);
 
 // ulib.c
 int stat(const char *, struct stat *);

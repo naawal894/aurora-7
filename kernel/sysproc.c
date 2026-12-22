@@ -110,3 +110,25 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+// Register the calling process as a named Aurora-7 subsystem.
+uint64
+sys_ship_register(void)
+{
+  int role;
+  int priority;
+
+  argint(0, &role);
+  argint(1, &priority);
+  return aurora_register(role, priority);
+}
+
+// Copy a consistent, bounded process telemetry snapshot to user space.
+uint64
+sys_ship_snapshot(void)
+{
+  uint64 destination;
+
+  argaddr(0, &destination);
+  return aurora_snapshot(destination);
+}
