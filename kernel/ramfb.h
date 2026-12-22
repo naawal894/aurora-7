@@ -1,0 +1,3 @@
+#define FB_WIDTH 320
+#define FB_HEIGHT 200
+#define FB_PIXELS (FB_WIDTH * FB_HEIGHT)

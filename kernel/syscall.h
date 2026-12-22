@@ -23,3 +23,4 @@
 #define SYS_sync   22
 #define SYS_ship_register 23
 #define SYS_ship_snapshot 24
+#define SYS_fb_present 25

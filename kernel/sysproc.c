@@ -132,3 +132,11 @@ sys_ship_snapshot(void)
   argaddr(0, &destination);
   return aurora_snapshot(destination);
 }
+
+uint64
+sys_fb_present(void)
+{
+  uint64 address;
+  argaddr(0, &address);
+  return ramfb_present(address);
+}

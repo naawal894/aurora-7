@@ -25,6 +25,9 @@
 #define VIRTIO0     0x10001000
 #define VIRTIO0_IRQ 1
 
+// QEMU virt fw_cfg device, used to configure the optional ramfb display.
+#define FWCFG 0x10100000L
+
 // core-local interrupt controller (CLINT)
 #define CLINT_BASE  0x02000000L
 #define CLINT(hart) (CLINT_BASE + (hart) * 4)

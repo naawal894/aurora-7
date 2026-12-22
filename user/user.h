@@ -1,6 +1,7 @@
 #define SBRK_ERROR ((char *)-1)
 
 struct stat;
+struct aurora_snapshot;
 
 // system calls
 int fork(void);
@@ -27,6 +28,7 @@ int uptime(void);
 int sync(void);
 int ship_register(int role, int priority);
 int ship_snapshot(struct aurora_snapshot *snapshot);
+int fb_present(const void *pixels);
 
 // ulib.c
 int stat(const char *, struct stat *);

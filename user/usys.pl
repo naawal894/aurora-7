@@ -45,3 +45,4 @@ entry("uptime");
 entry("sync");
 entry("ship_register");
 entry("ship_snapshot");
+entry("fb_present");
