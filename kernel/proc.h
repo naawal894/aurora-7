@@ -88,6 +88,11 @@ struct proc {
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
+  int aurora_role;      // Spacecraft subsystem role (AURORA_ROLE_*)
+  int priority;         // 0 is critical; larger values get less CPU time
+  uint run_ticks;       // Timer ticks spent RUNNING
+  uint wait_ticks;      // Timer ticks spent RUNNABLE but not selected
+  uint born_tick;       // Tick at which this process was allocated
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process

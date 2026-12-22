@@ -169,6 +169,7 @@ clockintr()
   if (cpuid() == 0) {
     acquire(&tickslock);
     ticks++;
+    aurora_tick();
     wakeup(&ticks);
     release(&tickslock);
   }

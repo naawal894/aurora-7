@@ -4,6 +4,7 @@
 #include "riscv.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "aurora.h"
 #include "defs.h"
 
 struct cpu cpus[NCPU];
@@ -14,6 +15,10 @@ struct proc *initproc;
 
 int nextpid = 1;
 struct spinlock pid_lock;
+
+// Read by the Aurora cockpit snapshot. It is only a display hint, so a stale
+// value is harmless on a multi-core build.
+int aurora_active_pid;
 
 extern void forkret(void);
 static void freeproc(struct proc *p);
@@ -124,6 +129,11 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->aurora_role = AURORA_ROLE_NONE;
+  p->priority = AURORA_PRIORITY_NORMAL;
+  p->run_ticks = 0;
+  p->wait_ticks = 0;
+  p->born_tick = ticks;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -167,6 +177,11 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  p->aurora_role = AURORA_ROLE_NONE;
+  p->priority = AURORA_PRIORITY_NORMAL;
+  p->run_ticks = 0;
+  p->wait_ticks = 0;
+  p->born_tick = 0;
   p->state = UNUSED;
 }
 
@@ -301,6 +316,10 @@ kfork(void)
   np->state = RUNNABLE;
   release(&np->lock);
 
+  if (p->aurora_role != AURORA_ROLE_NONE)
+    printk("@AURORA_EVT tick=%u event=FORK parent=%d child=%d\n", ticks,
+           p->pid, pid);
+
   return pid;
 }
 
@@ -329,6 +348,10 @@ kexit(int status)
 
   if (p == initproc)
     panic("init exiting");
+
+  if (p->aurora_role != AURORA_ROLE_NONE)
+    printk("@AURORA_EVT tick=%u event=EXIT pid=%d role=%d status=%d\n",
+           ticks, p->pid, p->aurora_role, status);
 
   // Close all open files.
   for (int fd = 0; fd < NOFILE; fd++) {
@@ -398,6 +421,8 @@ kwait(uint64 addr)
           freeproc(pp);
           release(&pp->lock);
           release(&wait_lock);
+          printk("@AURORA_EVT tick=%u event=REAP parent=%d child=%d\n", ticks,
+                 p->pid, pid);
           return pid;
         }
         release(&pp->lock);
@@ -430,6 +455,7 @@ scheduler(void)
 {
   struct proc *p;
   struct cpu *c = mycpu();
+  int next_index = 0;
 
   c->proc = 0;
   for (;;) {
@@ -442,31 +468,128 @@ scheduler(void)
     intr_off();
 
     int found = 0;
-    for (p = proc; p < &proc[NPROC]; p++) {
+    struct proc *chosen = 0;
+    int best_priority = AURORA_PRIORITY_MAX + 1;
+
+    // Look for the lowest numeric priority. Starting after the previously
+    // selected slot preserves round-robin fairness among equal priorities.
+    for (int offset = 0; offset < NPROC; offset++) {
+      int index = (next_index + offset) % NPROC;
+      p = &proc[index];
       acquire(&p->lock);
-      if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
+      if (p->state == RUNNABLE && p->priority < best_priority) {
+        chosen = p;
+        best_priority = p->priority;
+      }
+      release(&p->lock);
+    }
+
+    if (chosen != 0) {
+      acquire(&chosen->lock);
+      if (chosen->state == RUNNABLE) {
+        chosen->state = RUNNING;
+        chosen->wait_ticks = 0;
+        aurora_active_pid = chosen->pid;
+        c->proc = chosen;
+        next_index = ((int)(chosen - proc) + 1) % NPROC;
+        swtch(&c->context, &chosen->context);
 
         // Don't re-enable interrupts on release.
         mycpu()->intena = 0;
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
         c->proc = 0;
         found = 1;
       }
-      release(&p->lock);
+      release(&chosen->lock);
     }
     if (found == 0) {
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }
   }
+}
+
+// Called once per timer tick on CPU 0. Account for CPU use and age runnable
+// work. The scheduler uses the resulting priority on its next selection.
+void
+aurora_tick(void)
+{
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNING) {
+      p->run_ticks++;
+    } else if (p->state == RUNNABLE) {
+      p->wait_ticks++;
+      if (p->wait_ticks >= AURORA_AGING_TICKS && p->priority > 0) {
+        p->priority--;
+        p->wait_ticks = 0;
+        if (p->aurora_role != AURORA_ROLE_NONE)
+          printk("@AURORA_EVT tick=%u event=AGING pid=%d priority=%d\n",
+                 ticks, p->pid, p->priority);
+      }
+    }
+    release(&p->lock);
+  }
+}
+
+int
+aurora_register(int role, int priority)
+{
+  struct proc *p = myproc();
+
+  if (role < AURORA_ROLE_NAVIGATION || role > AURORA_ROLE_TELEMETRY ||
+      priority < AURORA_PRIORITY_CRITICAL || priority > AURORA_PRIORITY_MAX)
+    return -1;
+
+  acquire(&p->lock);
+  p->aurora_role = role;
+  p->priority = priority;
+  p->wait_ticks = 0;
+  release(&p->lock);
+
+  printk("@AURORA_EVT tick=%u event=REGISTER pid=%d role=%d priority=%d\n",
+         ticks, p->pid, role, priority);
+  return 0;
+}
+
+int
+aurora_snapshot(uint64 user_dst)
+{
+  struct aurora_snapshot snapshot;
+  struct proc *p;
+  int count = 0;
+
+  memset(&snapshot, 0, sizeof(snapshot));
+  snapshot.ticks = ticks;
+  snapshot.active_pid = aurora_active_pid;
+
+  // wait_lock protects parent links. It is acquired before each process lock,
+  // matching the locking order used by wait() and exit().
+  acquire(&wait_lock);
+  for (p = proc; p < &proc[NPROC] && count < AURORA_MAX_TASKS; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED) {
+      struct aurora_task_info *task = &snapshot.tasks[count++];
+      task->pid = p->pid;
+      task->parent_pid = p->parent ? p->parent->pid : 0;
+      task->state = p->state;
+      task->role = p->aurora_role;
+      task->priority = p->priority;
+      task->run_ticks = p->run_ticks;
+      task->wait_ticks = p->wait_ticks;
+      task->born_tick = p->born_tick;
+      safestrcpy(task->name, p->name, sizeof(task->name));
+      if (p->priority == AURORA_PRIORITY_CRITICAL)
+        snapshot.critical_tasks++;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+
+  snapshot.task_count = count;
+  return copyout(myproc()->pagetable, myproc()->sz, user_dst,
+                 (char *)&snapshot, sizeof(snapshot));
 }
 
 // Switch to scheduler.  Must hold only p->lock
