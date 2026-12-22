@@ -1,5 +1,17 @@
 # Aurora-7: xv6 Spacecraft Emergency Simulator
 
+## Course Information
+
+| Field | Details |
+| :--- | :--- |
+| **Student Name** | Nawal Fateh |
+| **Instructor Name** | Warda Aslam |
+| **Roll Number** | 242211 |
+| **Course** | Operating Systems |
+| **Course Code** | CS-325-L |
+| **Academic Session** | 2026–2027 |
+| **Institution** | Air University |
+
 Aurora-7 turns xv6-riscv into a spacecraft subsystem simulator. It is built to
 demonstrate the required OS concepts first, with a separate graphical cockpit
 as a final presentation layer.
