@@ -47,8 +47,8 @@ reap. These events come from `kernel/proc.c`, not from the graphical UI.
 Launch with `make qemu-gdb` in one terminal and GDB in another. A useful
 breakpoint is `scheduler`, `sys_ship_register`, or `aurora_snapshot`.
 
-## 8. Finish with the visual layer
+## 8. Show the graphical process monitor
 
-On Windows run `py ui/dashboard.py`. State clearly that Pygame is an optional
-presentation companion; the actual syscall, telemetry, process accounting, and
-scheduler implementation live in xv6.
+Start xv6 with `make qemu-gui CPUS=1` and run `cockpit` at the xv6 shell. The
+user program reads `ship_snapshot()` and draws its output through the kernel's
+`fb_present()` system call and QEMU's ramfb device.

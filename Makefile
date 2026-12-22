@@ -7,6 +7,7 @@ OBJS = \
   $K/console.o \
   $K/printk.o \
   $K/uart.o \
+  $K/ramfb.o \
   $K/kalloc.o \
   $K/spinlock.o \
   $K/string.o \
@@ -61,7 +62,7 @@ OBJCOPY = $(TOOLPREFIX)objcopy
 OBJDUMP = $(TOOLPREFIX)objdump
 
 # Deterministic builds.
-DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
+DETFLAGS = -ffile-prefix-map='$(CURDIR)'=.
 
 CFLAGS = -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS += $(DETFLAGS)
@@ -152,9 +153,12 @@ UPROGS=\
 	$U/_dorphan\
 	$U/_sync\
 	$U/_shipdemo\
+	$U/_cockpit\
+	$U/_auroratest\
+	$U/_schedcheck\
 
-fs.img: mkfs/mkfs README $(UPROGS)
-	mkfs/mkfs fs.img README $(UPROGS)
+fs.img: mkfs/mkfs README.md $(UPROGS)
+	mkfs/mkfs fs.img README.md $(UPROGS)
 
 -include kernel/*.d user/*.d
 
@@ -183,6 +187,10 @@ QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
 
 qemu: check-qemu-version $K/kernel fs.img
 	$(QEMU) $(QEMUOPTS)
+
+# Serial console stays in the terminal; ramfb opens a separate QEMU window.
+qemu-gui: check-qemu-version $K/kernel fs.img
+	$(QEMU) $(filter-out -nographic,$(QEMUOPTS)) -serial stdio -device ramfb
 
 .gdbinit: .gdbinit.tmpl-riscv
 	sed "s/:1234/:$(GDBPORT)/" < $^ > $@

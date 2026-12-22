@@ -151,6 +151,11 @@ main(int argc, char *argv[])
     if (shortname[0] == '_')
       shortname += 1;
 
+    // Preserve the stock xv6 /README name expected by usertests while the
+    // repository has a single GitHub-friendly README.md.
+    if (strcmp(shortname, "README.md") == 0)
+      shortname = "README";
+
     assert(strlen(shortname) <= DIRSIZ);
 
     inum = ialloc(T_FILE);
