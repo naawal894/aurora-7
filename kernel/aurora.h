@@ -37,7 +37,7 @@ struct aurora_task_info {
 struct aurora_snapshot {
   uint ticks;
   int task_count;
-  int active_pid;
+  int active_pid; // Most recently dispatched PID; may no longer be running.
   int critical_tasks;
   struct aurora_task_info tasks[AURORA_MAX_TASKS];
 };

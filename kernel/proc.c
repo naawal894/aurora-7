@@ -16,8 +16,8 @@ struct proc *initproc;
 int nextpid = 1;
 struct spinlock pid_lock;
 
-// Read by the Aurora cockpit snapshot. It is only a display hint, so a stale
-// value is harmless on a multi-core build.
+// Most recently dispatched PID, not a list of currently running processes.
+// Several schedulers and snapshot readers can access it concurrently.
 int aurora_active_pid;
 
 extern void forkret(void);
@@ -410,6 +410,8 @@ kwait(uint64 addr)
         if (pp->state == ZOMBIE) {
           // Found one.
           pid = pp->pid;
+          int aurora_event = pp->aurora_role != AURORA_ROLE_NONE ||
+                             p->aurora_role != AURORA_ROLE_NONE;
           if (addr != 0 &&
               copyout(p->pagetable, p->sz, addr, (char *)&pp->xstate,
                       sizeof(pp->xstate)) < 0) {
@@ -421,8 +423,9 @@ kwait(uint64 addr)
           freeproc(pp);
           release(&pp->lock);
           release(&wait_lock);
-          printk("@AURORA_EVT tick=%u event=REAP parent=%d child=%d\n", ticks,
-                 p->pid, pid);
+          if (aurora_event)
+            printk("@AURORA_EVT tick=%u event=REAP parent=%d child=%d\n", ticks,
+                   p->pid, pid);
           return pid;
         }
         release(&pp->lock);
@@ -485,11 +488,14 @@ scheduler(void)
     }
 
     if (chosen != 0) {
+      // Another CPU may select our candidate after the scan. Retry the scan
+      // rather than sleeping until the next timer interrupt in that case.
+      found = 1;
       acquire(&chosen->lock);
       if (chosen->state == RUNNABLE) {
         chosen->state = RUNNING;
         chosen->wait_ticks = 0;
-        aurora_active_pid = chosen->pid;
+        __atomic_store_n(&aurora_active_pid, chosen->pid, __ATOMIC_RELAXED);
         c->proc = chosen;
         next_index = ((int)(chosen - proc) + 1) % NPROC;
         swtch(&c->context, &chosen->context);
@@ -497,7 +503,6 @@ scheduler(void)
         // Don't re-enable interrupts on release.
         mycpu()->intena = 0;
         c->proc = 0;
-        found = 1;
       }
       release(&chosen->lock);
     }
@@ -562,7 +567,7 @@ aurora_snapshot(uint64 user_dst)
 
   memset(&snapshot, 0, sizeof(snapshot));
   snapshot.ticks = ticks;
-  snapshot.active_pid = aurora_active_pid;
+  snapshot.active_pid = __atomic_load_n(&aurora_active_pid, __ATOMIC_RELAXED);
 
   // wait_lock protects parent links. It is acquired before each process lock,
   // matching the locking order used by wait() and exit().

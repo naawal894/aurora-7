@@ -52,7 +52,7 @@ draw_console(struct aurora_snapshot *snapshot)
   printf("|             AURORA-7 SPACECRAFT KERNEL                  |\n");
   printf("|     Priority Scheduler + Live Process Telemetry         |\n");
   printf("+==========================================================+\n");
-  printf(" tick=%u  active-pid=%d  critical-tasks=%d\n\n", snapshot->ticks,
+  printf(" tick=%u  last-dispatched-pid=%d  critical-tasks=%d\n\n", snapshot->ticks,
          snapshot->active_pid, snapshot->critical_tasks);
   printf(" PID  ROLE       STATE    PRI  RUN   WAIT  PROCESS\n");
   printf(" --------------------------------------------------\n");
@@ -66,7 +66,7 @@ draw_console(struct aurora_snapshot *snapshot)
     else
       printf("  ");
     printf("%s", state_name(task->state));
-    if (task->state == SLEEPING)
+    if (task->state == 2) // SLEEPING in kernel/proc.h
       printf("    ");
     else
       printf("    ");
