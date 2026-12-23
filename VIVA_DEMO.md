@@ -40,12 +40,19 @@ Every syscall follows the same path:
 | `ship_setprio(pid, pri)` | 28 | `sys_ship_setprio` | `aurora_setprio()` in `kernel/proc.c` (sets `priority` and `base_priority`) |
 | `console_raw(on)` | 29 | `sys_console_raw` | `console_setraw()` in `kernel/console.c` (one byte per read, no echo; reset if owner exits) |
 
-**Keyboard driver (`kernel/virtio_kbd.c`):** `make qemu-gui` adds a
-`virtio-keyboard-device` on virtio-mmio slot 1 (`0x10002000`, PLIC IRQ 2).
-The driver posts 8 empty event buffers; when a key is pressed QEMU fills one
-and interrupts. `devintr()` → `virtio_kbd_intr()` turns the Linux keycode into
-ASCII (arrows → `ESC [ A..D`) and calls `consoleintr()`, the same entry the
-UART uses, so typing in the QEMU window works exactly like the serial terminal.
+**Input driver (`kernel/virtio_input.c`):** `make qemu-gui` adds a
+`virtio-keyboard-device` (slot 1, `0x10002000`, IRQ 2) and a
+`virtio-tablet-device` (slot 2, `0x10003000`, IRQ 3). For each, the driver posts
+8 empty event buffers; QEMU fills one per input event and interrupts.
+`devintr()` → `virtio_input_intr()` then:
+- keys: Linux keycode → ASCII (arrows → `ESC [ A..D`) → `consoleintr()`, the
+  same entry the UART uses;
+- mouse: remembers the absolute X/Y (0..32767 → 320×200) and, on a left click,
+  sends `ESC [ M xxx yyy` to the console; the wheel sends Up/Down. Clicks are
+  only sent while raw mode is on, so they never reach the shell.
+
+The cockpit parses those bytes and hit-tests one shared `buttons[]` table, so
+what is drawn is exactly what is clickable.
 
 - `ship_register()` validates role/priority and sets both `priority` and `base_priority`.
 - `ship_snapshot()` copies a bounded zeroed snapshot to user space with `copyout()`, including `base_priority` and `frozen`.
