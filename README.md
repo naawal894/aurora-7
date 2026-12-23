@@ -28,12 +28,25 @@ make qemu-gui CPUS=1
 ```
 
 QEMU opens a framebuffer window while its serial console remains in the
-terminal. In the xv6 shell, enter `cockpit`. In the serial terminal, enter
-`e` and press Enter to create a critical-priority repair process; enter `q`
-and press Enter to stop the cockpit and its subsystem processes. The alert
-indicates whether a repair process is present in the kernel snapshot. The
-monitor refreshes every five xv6 ticks. Terminate QEMU with Ctrl-C in the host
-terminal. `make qemu CPUS=1` runs the serial-only version.
+terminal. Keys can be typed into **either** one: the QEMU window has a virtio
+keyboard (`kernel/virtio_kbd.c`) that feeds the same console input as the
+serial line, so you never need to leave the UI. Run `cockpit`, then press
+(no Enter needed):
+
+- Up/Down (or `w`/`s`, `j`/`u`) — select any process (the table lists **every** process, including `init`, `sh` and `cockpit`)
+- Left/Right (or `+`/`-`) — raise/lower the selected task's priority (`ship_setprio()`)
+- Space (or `f`/`r`) — `freeze()` / `thaw()` the selected task (keeps its kernel `state`, stops scheduling and aging)
+- `n` — launch a new process (`fork()` + `exec("task")`); it appears with a green **NEW** badge and is auto-selected
+- `1`–`5` — launch a new NAV/LIFE/SHLD/REPR/TELE task
+- `k` (or `x`) — `kill()` the selected task (works even if frozen; only cockpit's own tasks)
+- `e` — spawn a critical-priority repair process (non-blocking)
+- `q` — stop the cockpit and its subsystem processes
+
+The monitor refreshes every five xv6 ticks and emits a terminal bell (`\a`) on
+control/emergency actions. (QEMU `virt` RISC-V has no simple PC-speaker buzzer,
+so the serial bell is used instead of a large `virtio-sound` driver.) Terminate
+QEMU with Ctrl-C in the host terminal. `make qemu CPUS=1` runs the serial-only
+version.
 
 Run `auroratest` in the xv6 shell to check syscall argument validation and
 snapshot contents. Spacecraft geometry is decorative; process data and the
@@ -54,14 +67,37 @@ Run `usertests -q` for xv6's quick regression suite.
   subsystem and sets its priority.
 - `ship_snapshot()` copies a bounded snapshot of process state and accounting
   to user space. `cockpit` reads these fields directly.
-- `fb_present()` copies a 320 × 200 XRGB8888 frame from user space to the
-kernel framebuffer, which QEMU displays through `ramfb`.
-- The scheduler selects by priority, rotates among equal priorities, and
-  promotes runnable tasks that have waited for 80 timer ticks.
+- `fb_present()` copies a 320 × 200 XRGB8888 frame from user space and scales
+  it 2× to a 640 × 400 kernel framebuffer, which QEMU displays through `ramfb`.
+- `freeze(pid)` / `thaw(pid)` pause and resume a process using a separate
+  `frozen` flag so `p->state` is preserved. `init`, `sh`, `cockpit`, and the
+  caller cannot be frozen; only a parent or `cockpit` may control a target.
+  `kill()` clears `frozen` so frozen processes can still exit cleanly.
+- The scheduler selects by priority, rotates among equal priorities, skips
+  frozen tasks, promotes runnable tasks after 80 timer ticks, and restores
+  `priority = base_priority` when a promoted task is dispatched.
 - `shipdemo` runs sample subsystem processes and emits lifecycle events.
+- `task ROLE PRI [TICKS]` is the subsystem program the cockpit `exec`s for every
+  task, so each task is a real new program named `task` (not a copy of
+  `cockpit`, which the kernel refuses to freeze).
+
+## Known limitations
+
+- `ship_register()` is intentionally unrestricted for this course project: any
+  process can register itself at priority `0` (Critical). Aging promotes waiting
+  tasks up to Critical so they still get a turn, and each promoted task drops
+  back to its registered `base_priority` after it is dispatched.
+- The "cockpit may control any task" rule trusts the process *name*
+  (`cockpit`). xv6 has no users or permissions, so this is a demo-level check,
+  not real security.
+- `ship_snapshot()` returns at most 16 processes (`AURORA_MAX_TASKS`); the
+  cockpit shows the first 13.
+- A frozen orphan is thawed when it is reparented to `init`, since `init`
+  never calls `thaw()`.
 
 Key files: `kernel/ramfb.c`, `kernel/proc.c`, `kernel/aurora.h`,
-`kernel/sysproc.c`, `user/cockpit.c`, and `user/shipdemo.c`.
+`kernel/sysproc.c`, `kernel/virtio_kbd.c`, `user/cockpit.c`, `user/task.c`,
+and `user/shipdemo.c`.
 
 This project builds on MIT's xv6-riscv. See `LICENSE` for copyright and
 license terms.
