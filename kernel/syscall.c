@@ -106,6 +106,10 @@ extern uint64 sys_sync(void);
 extern uint64 sys_ship_register(void);
 extern uint64 sys_ship_snapshot(void);
 extern uint64 sys_fb_present(void);
+extern uint64 sys_freeze(void);
+extern uint64 sys_thaw(void);
+extern uint64 sys_ship_setprio(void);
+extern uint64 sys_console_raw(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -136,6 +140,10 @@ static uint64 (*syscalls[])(void) = {
   [SYS_ship_register] = sys_ship_register,
   [SYS_ship_snapshot] = sys_ship_snapshot,
   [SYS_fb_present] = sys_fb_present,
+  [SYS_freeze]  = sys_freeze,
+  [SYS_thaw]    = sys_thaw,
+  [SYS_ship_setprio] = sys_ship_setprio,
+  [SYS_console_raw]  = sys_console_raw,
   // clang-format on
 };
 

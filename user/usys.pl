@@ -46,3 +46,7 @@ entry("sync");
 entry("ship_register");
 entry("ship_snapshot");
 entry("fb_present");
+entry("freeze");
+entry("thaw");
+entry("ship_setprio");
+entry("console_raw");

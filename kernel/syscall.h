@@ -24,3 +24,7 @@
 #define SYS_ship_register 23
 #define SYS_ship_snapshot 24
 #define SYS_fb_present 25
+#define SYS_freeze 26
+#define SYS_thaw 27
+#define SYS_ship_setprio 28
+#define SYS_console_raw 29

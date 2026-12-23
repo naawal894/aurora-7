@@ -140,3 +140,41 @@ sys_fb_present(void)
   argaddr(0, &address);
   return ramfb_present(address);
 }
+
+// Pause a process without overwriting its scheduling state.
+uint64
+sys_freeze(void)
+{
+  int pid;
+  argint(0, &pid);
+  return aurora_freeze(pid);
+}
+
+// Resume a previously frozen process.
+uint64
+sys_thaw(void)
+{
+  int pid;
+  argint(0, &pid);
+  return aurora_thaw(pid);
+}
+
+// Change a controlled process's priority live (0=critical .. 3=background).
+uint64
+sys_ship_setprio(void)
+{
+  int pid, pri;
+  argint(0, &pid);
+  argint(1, &pri);
+  return aurora_setprio(pid, pri);
+}
+
+// Toggle raw single-byte console input for interactive arrow-key control.
+uint64
+sys_console_raw(void)
+{
+  int on;
+  argint(0, &on);
+  console_setraw(on);
+  return 0;
+}

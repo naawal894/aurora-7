@@ -29,6 +29,10 @@ int sync(void);
 int ship_register(int role, int priority);
 int ship_snapshot(struct aurora_snapshot *snapshot);
 int fb_present(const void *pixels);
+int freeze(int pid);
+int thaw(int pid);
+int ship_setprio(int pid, int priority);
+int console_raw(int on);
 
 // ulib.c
 int stat(const char *, struct stat *);
