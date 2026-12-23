@@ -619,6 +619,124 @@ aurora_snapshot(uint64 user_dst)
                  (char *)&snapshot, sizeof(snapshot));
 }
 
+// Helper: only the target's parent or the cockpit may freeze/thaw a process.
+// Caller must hold wait_lock and p->lock.
+static int
+aurora_can_control(struct proc *caller, struct proc *target)
+{
+  if (target->parent == caller)
+    return 1;
+  if (strncmp(caller->name, "cockpit", sizeof(caller->name)) == 0)
+    return 1;
+  return 0;
+}
+
+// Pause a process using a separate flag so p->state is preserved.
+int
+aurora_freeze(int pid)
+{
+  struct proc *caller = myproc();
+  struct proc *p;
+  int found = -1;
+
+  if (pid <= 1)
+    return -1; // reject invalid PIDs and init (PID 1)
+
+  acquire(&wait_lock);
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->pid == pid && p->state != UNUSED && p->state != ZOMBIE) {
+      // Refuse self, init, shell, cockpit, already-frozen, or unauthorized.
+      if (p != caller && p != initproc &&
+          strncmp(p->name, "sh", sizeof(p->name)) != 0 &&
+          strncmp(p->name, "cockpit", sizeof(p->name)) != 0 &&
+          !p->frozen && aurora_can_control(caller, p)) {
+        p->frozen = 1;
+        found = 0;
+      }
+      release(&p->lock);
+      break;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+
+  if (found == 0)
+    printk("@AURORA_EVT tick=%u event=FREEZE pid=%d by=%d\n", ticks, pid,
+           caller->pid);
+  return found;
+}
+
+// Resume a frozen process. Its saved state (RUNNABLE/SLEEPING) stays intact.
+int
+aurora_thaw(int pid)
+{
+  struct proc *caller = myproc();
+  struct proc *p;
+  int found = -1;
+
+  if (pid <= 0)
+    return -1;
+
+  acquire(&wait_lock);
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->pid == pid && p->state != UNUSED && p->state != ZOMBIE) {
+      if (p->frozen && aurora_can_control(caller, p)) {
+        p->frozen = 0;
+        p->wait_ticks = 0;
+        found = 0;
+      }
+      release(&p->lock);
+      break;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+
+  if (found == 0)
+    printk("@AURORA_EVT tick=%u event=THAW pid=%d by=%d\n", ticks, pid,
+           caller->pid);
+  return found;
+}
+
+// Change another controlled process's priority live (parent or cockpit).
+int
+aurora_setprio(int pid, int priority)
+{
+  struct proc *caller = myproc();
+  struct proc *p;
+  int found = -1;
+
+  if (pid <= 1 || priority < AURORA_PRIORITY_CRITICAL ||
+      priority > AURORA_PRIORITY_MAX)
+    return -1;
+
+  acquire(&wait_lock);
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->pid == pid && p->state != UNUSED && p->state != ZOMBIE) {
+      if (p != initproc &&
+          strncmp(p->name, "sh", sizeof(p->name)) != 0 &&
+          aurora_can_control(caller, p)) {
+        p->priority = priority;
+        p->base_priority = priority;
+        p->wait_ticks = 0;
+        found = 0;
+      }
+      release(&p->lock);
+      break;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+
+  if (found == 0)
+    printk("@AURORA_EVT tick=%u event=PRIO pid=%d priority=%d by=%d\n", ticks,
+           pid, priority, caller->pid);
+  return found;
+}
+
 // Switch to scheduler.  Must hold only p->lock
 // and have changed proc->state. Saves and restores
 // intena because intena is a property of this
@@ -759,6 +877,8 @@ kkill(int pid)
     acquire(&p->lock);
     if (p->pid == pid) {
       p->killed = 1;
+      // Clear frozen so a killed process can be scheduled and exit cleanly.
+      p->frozen = 0;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         p->state = RUNNABLE;
