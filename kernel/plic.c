@@ -15,6 +15,7 @@ plicinit(void)
   *(volatile uint32 *)(PLIC + UART0_IRQ * 4) = 1;
   *(volatile uint32 *)(PLIC + VIRTIO0_IRQ * 4) = 1;
   *(volatile uint32 *)(PLIC + VIRTIO1_IRQ * 4) = 1;
+  *(volatile uint32 *)(PLIC + VIRTIO2_IRQ * 4) = 1;
 }
 
 void
@@ -25,7 +26,8 @@ plicinithart(void)
   // set enable bits for this hart's S-mode
   // for the uart and virtio disk.
   *(volatile uint32 *)PLIC_SENABLE(hart) =
-    (1 << UART0_IRQ) | (1 << VIRTIO0_IRQ) | (1 << VIRTIO1_IRQ);
+    (1 << UART0_IRQ) | (1 << VIRTIO0_IRQ) | (1 << VIRTIO1_IRQ) |
+    (1 << VIRTIO2_IRQ);
 
   // set this hart's S-mode priority threshold to 0.
   *(volatile uint32 *)PLIC_SPRIORITY(hart) = 0;

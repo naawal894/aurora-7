@@ -203,7 +203,9 @@ devintr()
     } else if (irq == VIRTIO0_IRQ) {
       virtio_disk_intr();
     } else if (irq == VIRTIO1_IRQ) {
-      virtio_kbd_intr();
+      virtio_input_intr(0); // keyboard
+    } else if (irq == VIRTIO2_IRQ) {
+      virtio_input_intr(1); // mouse (tablet)
     } else if (irq) {
       printk("unexpected interrupt irq=%d\n", irq);
     }

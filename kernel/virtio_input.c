@@ -1,10 +1,13 @@
 //
-// Aurora-7: tiny driver for QEMU's virtio keyboard.
-// Keys typed into the QEMU graphics window are turned into ASCII and fed to
-// consoleintr(), exactly as if they had arrived on the serial UART.
-// So the cockpit UI can be driven without clicking back to the terminal.
+// Aurora-7: tiny driver for QEMU's virtio input devices (keyboard + tablet).
+// Lets the cockpit be used directly in the QEMU graphics window:
+//   - key presses become ASCII and go to consoleintr(), like UART input;
+//   - a left click becomes the console bytes "ESC [ M xxx yyy" (decimal
+//     framebuffer coordinates, 320x200), and the wheel becomes Up/Down.
+// Clicks/wheel are only sent while a program enabled raw console mode.
 //
 // qemu ... -device virtio-keyboard-device,bus=virtio-mmio-bus.1
+//          -device virtio-tablet-device,bus=virtio-mmio-bus.2
 //
 
 #include "types.h"
@@ -14,24 +17,42 @@
 #include "memlayout.h"
 #include "virtio.h"
 
-#define R(r) ((volatile uint32 *)(VIRTIO1 + (r)))
-
 #define VIRTIO_ID_INPUT 18 // virtio device type for keyboards/mice
-#define EV_KEY 1           // Linux input event type for key changes
+
+// Linux input event types/codes we care about.
+#define EV_KEY 1
+#define EV_REL 2
+#define EV_ABS 3
+#define BTN_LEFT 272
+#define REL_WHEEL 8
+#define ABS_MAX 32768 // tablet coordinates run 0..32767
+
+// Logical cockpit screen size (see kernel/ramfb.h).
+#define SCREEN_W 320
+#define SCREEN_H 200
 
 // One input event, written by the device (virtio spec 5.8.6).
 struct virtio_input_event {
-  uint16 type;  // EV_KEY for key press/release
-  uint16 code;  // Linux keycode (KEY_A = 30, ...)
-  uint32 value; // 1 = press, 2 = auto-repeat, 0 = release
+  uint16 type;  // EV_KEY, EV_REL, EV_ABS, ...
+  uint16 code;  // which key / axis
+  uint32 value; // key: 1 press, 2 repeat, 0 release; axis: position/delta
 };
 
-static struct virtq_desc *desc;
-static struct virtq_avail *avail;
-static struct virtq_used *used;
-static struct virtio_input_event events[NUM]; // one buffer per descriptor
-static uint16 used_idx;
-static int present, shift, ctrl;
+// Per-device state: index 0 = keyboard (slot 1), 1 = tablet (slot 2).
+static struct input {
+  uint64 base;
+  struct virtq_desc *desc;
+  struct virtq_avail *avail;
+  struct virtq_used *used;
+  struct virtio_input_event events[NUM]; // one buffer per descriptor
+  uint16 used_idx;
+  int present;
+} dev[2];
+
+static int shift, ctrl;    // keyboard modifiers
+static int mouse_x, mouse_y; // last tablet position, in screen pixels
+
+#define R(d, r) ((volatile uint32 *)((d)->base + (r)))
 
 // Linux keycode -> ASCII, index = keycode (0..57). 0 = ignored.
 static char normal[] = "\0\033" "1234567890-=\b\t" "qwertyuiop[]\r\0"
@@ -41,70 +62,96 @@ static char shifted[] = "\0\033" "!@#$%^&*()_+\b\t" "QWERTYUIOP{}\r\0"
 
 // Hand descriptor i back to the device so it can fill in the next event.
 static void
-give(int i)
+give(struct input *d, int i)
 {
-  avail->ring[avail->idx % NUM] = i;
+  d->avail->ring[d->avail->idx % NUM] = i;
   __sync_synchronize();
-  avail->idx += 1;
+  d->avail->idx += 1;
 }
 
-void
-virtio_kbd_init(void)
+static void
+init_one(struct input *d, uint64 base)
 {
+  d->base = base;
   // Optional device: only present under `make qemu-gui`.
-  if (*R(VIRTIO_MMIO_MAGIC_VALUE) != 0x74726976 ||
-      *R(VIRTIO_MMIO_VERSION) != 2 ||
-      *R(VIRTIO_MMIO_DEVICE_ID) != VIRTIO_ID_INPUT)
+  if (*R(d, VIRTIO_MMIO_MAGIC_VALUE) != 0x74726976 ||
+      *R(d, VIRTIO_MMIO_VERSION) != 2 ||
+      *R(d, VIRTIO_MMIO_DEVICE_ID) != VIRTIO_ID_INPUT)
     return;
 
   // Same handshake as virtio_disk_init(), but we ask for no features.
   uint32 status = 0;
-  *R(VIRTIO_MMIO_STATUS) = status;
+  *R(d, VIRTIO_MMIO_STATUS) = status;
   status |= VIRTIO_CONFIG_S_ACKNOWLEDGE | VIRTIO_CONFIG_S_DRIVER;
-  *R(VIRTIO_MMIO_STATUS) = status;
-  *R(VIRTIO_MMIO_DRIVER_FEATURES) = 0;
+  *R(d, VIRTIO_MMIO_STATUS) = status;
+  *R(d, VIRTIO_MMIO_DRIVER_FEATURES) = 0;
   status |= VIRTIO_CONFIG_S_FEATURES_OK;
-  *R(VIRTIO_MMIO_STATUS) = status;
-  if (!(*R(VIRTIO_MMIO_STATUS) & VIRTIO_CONFIG_S_FEATURES_OK))
+  *R(d, VIRTIO_MMIO_STATUS) = status;
+  if (!(*R(d, VIRTIO_MMIO_STATUS) & VIRTIO_CONFIG_S_FEATURES_OK))
     return;
 
-  // Queue 0 is the "eventq": device -> driver key events.
-  *R(VIRTIO_MMIO_QUEUE_SEL) = 0;
-  if (*R(VIRTIO_MMIO_QUEUE_NUM_MAX) < NUM)
+  // Queue 0 is the "eventq": device -> driver input events.
+  *R(d, VIRTIO_MMIO_QUEUE_SEL) = 0;
+  if (*R(d, VIRTIO_MMIO_QUEUE_NUM_MAX) < NUM)
     return;
-  desc = kalloc();
-  avail = kalloc();
-  used = kalloc();
-  if (!desc || !avail || !used)
-    panic("virtio kbd kalloc");
-  memset(desc, 0, PGSIZE);
-  memset(avail, 0, PGSIZE);
-  memset(used, 0, PGSIZE);
+  d->desc = kalloc();
+  d->avail = kalloc();
+  d->used = kalloc();
+  if (!d->desc || !d->avail || !d->used)
+    panic("virtio input kalloc");
+  memset(d->desc, 0, PGSIZE);
+  memset(d->avail, 0, PGSIZE);
+  memset(d->used, 0, PGSIZE);
 
-  *R(VIRTIO_MMIO_QUEUE_NUM) = NUM;
-  *R(VIRTIO_MMIO_QUEUE_DESC_LOW) = (uint64)desc;
-  *R(VIRTIO_MMIO_QUEUE_DESC_HIGH) = (uint64)desc >> 32;
-  *R(VIRTIO_MMIO_DRIVER_DESC_LOW) = (uint64)avail;
-  *R(VIRTIO_MMIO_DRIVER_DESC_HIGH) = (uint64)avail >> 32;
-  *R(VIRTIO_MMIO_DEVICE_DESC_LOW) = (uint64)used;
-  *R(VIRTIO_MMIO_DEVICE_DESC_HIGH) = (uint64)used >> 32;
-  *R(VIRTIO_MMIO_QUEUE_READY) = 1;
+  *R(d, VIRTIO_MMIO_QUEUE_NUM) = NUM;
+  *R(d, VIRTIO_MMIO_QUEUE_DESC_LOW) = (uint64)d->desc;
+  *R(d, VIRTIO_MMIO_QUEUE_DESC_HIGH) = (uint64)d->desc >> 32;
+  *R(d, VIRTIO_MMIO_DRIVER_DESC_LOW) = (uint64)d->avail;
+  *R(d, VIRTIO_MMIO_DRIVER_DESC_HIGH) = (uint64)d->avail >> 32;
+  *R(d, VIRTIO_MMIO_DEVICE_DESC_LOW) = (uint64)d->used;
+  *R(d, VIRTIO_MMIO_DEVICE_DESC_HIGH) = (uint64)d->used >> 32;
+  *R(d, VIRTIO_MMIO_QUEUE_READY) = 1;
 
   // Pre-post NUM empty event buffers for the device to write into.
   for (int i = 0; i < NUM; i++) {
-    desc[i].addr = (uint64)&events[i];
-    desc[i].len = sizeof(struct virtio_input_event);
-    desc[i].flags = VRING_DESC_F_WRITE;
-    give(i);
+    d->desc[i].addr = (uint64)&d->events[i];
+    d->desc[i].len = sizeof(struct virtio_input_event);
+    d->desc[i].flags = VRING_DESC_F_WRITE;
+    give(d, i);
   }
 
   status |= VIRTIO_CONFIG_S_DRIVER_OK;
-  *R(VIRTIO_MMIO_STATUS) = status;
-  *R(VIRTIO_MMIO_QUEUE_NOTIFY) = 0;
-  present = 1;
+  *R(d, VIRTIO_MMIO_STATUS) = status;
+  *R(d, VIRTIO_MMIO_QUEUE_NOTIFY) = 0;
+  d->present = 1;
+  printk("virtio-input: %s ready\n", base == VIRTIO1 ? "keyboard" : "mouse");
 }
 
-// Translate one key event into console bytes.
+void
+virtio_input_init(void)
+{
+  init_one(&dev[0], VIRTIO1);
+  init_one(&dev[1], VIRTIO2);
+}
+
+// Send an escape sequence such as "\033[A" to the console.
+static void
+send_seq(char *s)
+{
+  for (; *s; s++)
+    consoleintr(*s);
+}
+
+// Send a 3-digit decimal number (000..999) to the console.
+static void
+send_num(int n)
+{
+  consoleintr('0' + n / 100 % 10);
+  consoleintr('0' + n / 10 % 10);
+  consoleintr('0' + n % 10);
+}
+
+// Translate one keyboard key event into console bytes.
 static void
 key(uint16 code, uint32 value)
 {
@@ -120,14 +167,10 @@ key(uint16 code, uint32 value)
     return;
 
   // Arrow keys become ANSI escapes, same bytes a terminal sends.
-  char arrow = code == 103 ? 'A' : code == 108 ? 'B'
-             : code == 106 ? 'C' : code == 105 ? 'D' : 0;
-  if (arrow) {
-    consoleintr('\033');
-    consoleintr('[');
-    consoleintr(arrow);
-    return;
-  }
+  if (code == 103) { send_seq("\033[A"); return; }
+  if (code == 108) { send_seq("\033[B"); return; }
+  if (code == 106) { send_seq("\033[C"); return; }
+  if (code == 105) { send_seq("\033[D"); return; }
 
   if (code >= sizeof(normal) - 1)
     return;
@@ -139,22 +182,44 @@ key(uint16 code, uint32 value)
   consoleintr(c);
 }
 
-void
-virtio_kbd_intr(void)
+// Handle one event from either device.
+static void
+event(struct virtio_input_event *e)
 {
-  if (!present)
+  if (e->type == EV_ABS && e->code == 0)
+    mouse_x = e->value * SCREEN_W / ABS_MAX;
+  else if (e->type == EV_ABS && e->code == 1)
+    mouse_y = e->value * SCREEN_H / ABS_MAX;
+  else if (e->type == EV_KEY && e->code == BTN_LEFT) {
+    if (e->value == 1 && console_israw()) { // press, cockpit listening
+      send_seq("\033[M");
+      send_num(mouse_x);
+      send_num(mouse_y);
+    }
+  } else if (e->type == EV_REL && e->code == REL_WHEEL) {
+    if (console_israw()) // wheel up = previous row, down = next row
+      send_seq((int)e->value > 0 ? "\033[A" : "\033[B");
+  } else if (e->type == EV_KEY) {
+    key(e->code, e->value);
+  }
+}
+
+void
+virtio_input_intr(int which)
+{
+  struct input *d = &dev[which];
+  if (!d->present)
     return;
-  *R(VIRTIO_MMIO_INTERRUPT_ACK) = *R(VIRTIO_MMIO_INTERRUPT_STATUS) & 0x3;
+  *R(d, VIRTIO_MMIO_INTERRUPT_ACK) = *R(d, VIRTIO_MMIO_INTERRUPT_STATUS) & 0x3;
   __sync_synchronize();
 
   // Drain every event the device finished, then recycle its buffer.
-  while (used_idx != used->idx) {
+  while (d->used_idx != d->used->idx) {
     __sync_synchronize();
-    int id = used->ring[used_idx % NUM].id;
-    if (events[id].type == EV_KEY)
-      key(events[id].code, events[id].value);
-    give(id);
-    used_idx += 1;
+    int id = d->used->ring[d->used_idx % NUM].id;
+    event(&d->events[id]);
+    give(d, id);
+    d->used_idx += 1;
   }
-  *R(VIRTIO_MMIO_QUEUE_NOTIFY) = 0;
+  *R(d, VIRTIO_MMIO_QUEUE_NOTIFY) = 0;
 }

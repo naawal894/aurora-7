@@ -26,6 +26,8 @@
 #define VIRTIO0_IRQ 1
 #define VIRTIO1     0x10002000 // Aurora-7: virtio keyboard (qemu-gui)
 #define VIRTIO1_IRQ 2
+#define VIRTIO2     0x10003000 // Aurora-7: virtio tablet = mouse (qemu-gui)
+#define VIRTIO2_IRQ 3
 
 // QEMU virt fw_cfg device, used to configure the optional ramfb display.
 #define FWCFG 0x10100000L

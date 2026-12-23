@@ -193,9 +193,9 @@ void            virtio_disk_init(void);
 void            virtio_disk_rw(struct buf *, int);
 void            virtio_disk_intr(void);
 
-// virtio_kbd.c
-void            virtio_kbd_init(void);
-void            virtio_kbd_intr(void);
+// virtio_input.c
+void            virtio_input_init(void);
+void            virtio_input_intr(int);
 
 // number of elements in fixed-size array
 #define NELEM(x) (sizeof(x) / sizeof((x)[0]))
