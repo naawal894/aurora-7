@@ -23,19 +23,43 @@ shipdemo
 Point out the Navigation, Life Support, Shields, Repair, and Telemetry tasks.
 Their role and priority are supplied by `ship_register(role, priority)`.
 
-## 4. Explain the two independent system calls
+## 4. Explain the custom system calls (user → kernel → user)
 
-- `ship_register()` validates role/priority and changes the current process.
-- `ship_snapshot()` copies a bounded process snapshot to user space with
-  `copyout()`. It includes PID, parent PID, state, role, priority, run ticks,
-  wait ticks, creation tick, and process name.
+Every syscall follows the same path:
+`user/user.h` → `user/usys.S` (`li a7, SYS_*; ecall`) → `trampoline.S` →
+`usertrap()` (`kernel/trap.c`) → `syscall()` (`kernel/syscall.c`) → handler in
+`kernel/sysproc.c` → return value placed in `trapframe->a0` → `userret`.
+
+| Syscall | # | Handler | Kernel Function |
+| :--- | :--- | :--- | :--- |
+| `ship_register(role, pri)` | 23 | `sys_ship_register` | `aurora_register()` in `kernel/proc.c` |
+| `ship_snapshot(dst)` | 24 | `sys_ship_snapshot` | `aurora_snapshot()` in `kernel/proc.c` |
+| `fb_present(pixels)` | 25 | `sys_fb_present` | `ramfb_present()` in `kernel/ramfb.c` (scales 320×200 → 640×400) |
+| `freeze(pid)` | 26 | `sys_freeze` | `aurora_freeze()` in `kernel/proc.c` |
+| `thaw(pid)` | 27 | `sys_thaw` | `aurora_thaw()` in `kernel/proc.c` |
+| `ship_setprio(pid, pri)` | 28 | `sys_ship_setprio` | `aurora_setprio()` in `kernel/proc.c` (sets `priority` and `base_priority`) |
+| `console_raw(on)` | 29 | `sys_console_raw` | `console_setraw()` in `kernel/console.c` (one byte per read, no echo; reset if owner exits) |
+
+**Keyboard driver (`kernel/virtio_kbd.c`):** `make qemu-gui` adds a
+`virtio-keyboard-device` on virtio-mmio slot 1 (`0x10002000`, PLIC IRQ 2).
+The driver posts 8 empty event buffers; when a key is pressed QEMU fills one
+and interrupts. `devintr()` → `virtio_kbd_intr()` turns the Linux keycode into
+ASCII (arrows → `ESC [ A..D`) and calls `consoleintr()`, the same entry the
+UART uses, so typing in the QEMU window works exactly like the serial terminal.
+
+- `ship_register()` validates role/priority and sets both `priority` and `base_priority`.
+- `ship_snapshot()` copies a bounded zeroed snapshot to user space with `copyout()`, including `base_priority` and `frozen`.
+- `freeze()` / `thaw()` use a separate `frozen` flag so `p->state` stays intact, enforce parent/`cockpit` authorization under `wait_lock` → `p->lock`, and reject `init`, `sh`, `cockpit`, and self.
 
 ## 5. Explain scheduling
 
-Priority `0` is critical and `3` is background. `scheduler()` scans from the
-slot after the last chosen process, so equal-priority work remains round robin.
-Every 80 runnable ticks, `aurora_tick()` promotes a waiting process by one
-priority level. This is aging and prevents starvation.
+Priority `0` is critical and `3` is background. `scheduler()` skips frozen
+processes and scans from the slot after the last chosen process, so
+equal-priority work remains round robin. Every 80 runnable ticks,
+`aurora_tick()` (called after releasing `tickslock`, printing `AGING` after
+releasing `p->lock`) promotes a waiting non-frozen process by one priority
+level. When dispatched, `scheduler()` restores `priority = base_priority`, so
+aging is temporary and prevents starvation without permanently elevating a task.
 
 ## 6. Show lifecycle evidence
 
