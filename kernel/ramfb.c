@@ -31,7 +31,8 @@ struct ramfb_config {
   uint stride;
 } __attribute__((packed));
 
-static uint pixels[FB_PIXELS] __attribute__((aligned(4096)));
+static uint pixels[FB_OUT_PIXELS] __attribute__((aligned(4096)));
+static uint user_buf[FB_PIXELS]; // 320x200 frame copied from user space
 static struct spinlock fb_lock;
 static int available;
 
@@ -93,9 +94,9 @@ ramfb_init(void)
     .address = be64((uint64)pixels),
     .fourcc = be32(0x34325258), // DRM_FORMAT_XRGB8888
     .flags = 0,
-    .width = be32(FB_WIDTH),
-    .height = be32(FB_HEIGHT),
-    .stride = be32(FB_WIDTH * 4),
+    .width = be32(FB_OUT_WIDTH),
+    .height = be32(FB_OUT_HEIGHT),
+    .stride = be32(FB_OUT_WIDTH * 4),
   };
   struct fw_dma dma __attribute__((aligned(16))) = {
     .control = be32(((uint)selector << 16) | DMA_SELECT | DMA_WRITE),
@@ -113,7 +114,8 @@ ramfb_init(void)
     return;
   }
   available = 1;
-  printk("ramfb: %dx%d ready\n", FB_WIDTH, FB_HEIGHT);
+  printk("ramfb: %dx%d ready (logical %dx%d, %dx scale)\n",
+         FB_OUT_WIDTH, FB_OUT_HEIGHT, FB_WIDTH, FB_HEIGHT, FB_SCALE);
 }
 
 int
@@ -123,8 +125,24 @@ ramfb_present(uint64 user_pixels)
   if (!available)
     return -1;
   acquire(&fb_lock);
-  int result = copyin(p->pagetable, p->sz, (char *)pixels, user_pixels,
-                      sizeof(pixels));
+  int result = copyin(p->pagetable, p->sz, (char *)user_buf, user_pixels,
+                      sizeof(user_buf));
+  if (result == 0) {
+    // Crisp 2x nearest-neighbor upscale into the 640x400 display buffer.
+    for (int y = 0; y < FB_HEIGHT; y++) {
+      uint *src = &user_buf[y * FB_WIDTH];
+      uint *dst0 = &pixels[(y * FB_SCALE) * FB_OUT_WIDTH];
+      uint *dst1 = dst0 + FB_OUT_WIDTH;
+      for (int x = 0; x < FB_WIDTH; x++) {
+        uint c = src[x];
+        int dx = x * FB_SCALE;
+        dst0[dx] = c;
+        dst0[dx + 1] = c;
+        dst1[dx] = c;
+        dst1[dx + 1] = c;
+      }
+    }
+  }
   release(&fb_lock);
   return result;
 }
