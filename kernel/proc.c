@@ -337,6 +337,10 @@ reparent(struct proc *p)
   for (pp = proc; pp < &proc[NPROC]; pp++) {
     if (pp->parent == p) {
       pp->parent = initproc;
+      // init never calls thaw(), so an orphan must not stay frozen forever.
+      acquire(&pp->lock);
+      pp->frozen = 0;
+      release(&pp->lock);
       wakeup(initproc);
     }
   }
