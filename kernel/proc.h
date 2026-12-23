@@ -89,7 +89,9 @@ struct proc {
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
   int aurora_role;      // Spacecraft subsystem role (AURORA_ROLE_*)
-  int priority;         // 0 is critical; larger values get less CPU time
+  int priority;         // Effective priority; 0 is critical. Aging lowers it.
+  int base_priority;    // Priority chosen by ship_register; restored after a run
+  int frozen;           // Nonzero when paused by freeze(); preserves p->state
   uint run_ticks;       // Timer ticks spent RUNNING
   uint wait_ticks;      // Timer ticks spent RUNNABLE but not selected
   uint born_tick;       // Tick at which this process was allocated

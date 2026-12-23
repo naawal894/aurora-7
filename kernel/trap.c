@@ -169,9 +169,11 @@ clockintr()
   if (cpuid() == 0) {
     acquire(&tickslock);
     ticks++;
-    aurora_tick();
     wakeup(&ticks);
     release(&tickslock);
+    // Only CPU 0 changes ticks, so aurora_tick() does not need tickslock.
+    // Running it here keeps AGING printk output out of that lock.
+    aurora_tick();
   }
 
   // ask for the next timer interrupt. this also clears

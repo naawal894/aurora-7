@@ -73,7 +73,9 @@ run_case(int aging)
         min = p->run_ticks;
       if (p->run_ticks > max)
         max = p->run_ticks;
-      if (j == 0 && p->priority < 3 && p->run_ticks > 0)
+      // Aging is temporary now, so priority is back to 3 after the turn.
+      // Worker 0 is background; it only runs if aging promoted it.
+      if (j == 0 && p->run_ticks > 0)
         promoted = 1;
       printf("SCHED worker=%d priority=%d run=%u wait=%u\n", j, p->priority,
              p->run_ticks, p->wait_ticks);

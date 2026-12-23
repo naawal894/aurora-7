@@ -28,6 +28,8 @@ struct aurora_task_info {
   int state;
   int role;
   int priority;
+  int base_priority;
+  int frozen;
   uint run_ticks;
   uint wait_ticks;
   uint born_tick;

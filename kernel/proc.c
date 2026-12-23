@@ -131,6 +131,8 @@ found:
   p->state = USED;
   p->aurora_role = AURORA_ROLE_NONE;
   p->priority = AURORA_PRIORITY_NORMAL;
+  p->base_priority = AURORA_PRIORITY_NORMAL;
+  p->frozen = 0;
   p->run_ticks = 0;
   p->wait_ticks = 0;
   p->born_tick = ticks;
@@ -179,6 +181,8 @@ freeproc(struct proc *p)
   p->xstate = 0;
   p->aurora_role = AURORA_ROLE_NONE;
   p->priority = AURORA_PRIORITY_NORMAL;
+  p->base_priority = AURORA_PRIORITY_NORMAL;
+  p->frozen = 0;
   p->run_ticks = 0;
   p->wait_ticks = 0;
   p->born_tick = 0;
@@ -480,7 +484,7 @@ scheduler(void)
       int index = (next_index + offset) % NPROC;
       p = &proc[index];
       acquire(&p->lock);
-      if (p->state == RUNNABLE && p->priority < best_priority) {
+      if (p->state == RUNNABLE && !p->frozen && p->priority < best_priority) {
         chosen = p;
         best_priority = p->priority;
       }
@@ -492,9 +496,12 @@ scheduler(void)
       // rather than sleeping until the next timer interrupt in that case.
       found = 1;
       acquire(&chosen->lock);
-      if (chosen->state == RUNNABLE) {
+      if (chosen->state == RUNNABLE && !chosen->frozen) {
         chosen->state = RUNNING;
         chosen->wait_ticks = 0;
+        // Aging only lasts until the process gets its turn: drop back to
+        // the priority it registered with (no-op if it was never promoted).
+        chosen->priority = chosen->base_priority;
         __atomic_store_n(&aurora_active_pid, chosen->pid, __ATOMIC_RELAXED);
         c->proc = chosen;
         next_index = ((int)(chosen - proc) + 1) % NPROC;
@@ -521,20 +528,29 @@ aurora_tick(void)
   struct proc *p;
 
   for (p = proc; p < &proc[NPROC]; p++) {
+    int aged = 0, pid = 0, priority = 0;
+
     acquire(&p->lock);
     if (p->state == RUNNING) {
       p->run_ticks++;
-    } else if (p->state == RUNNABLE) {
+    } else if (p->state == RUNNABLE && !p->frozen) {
       p->wait_ticks++;
       if (p->wait_ticks >= AURORA_AGING_TICKS && p->priority > 0) {
         p->priority--;
         p->wait_ticks = 0;
-        if (p->aurora_role != AURORA_ROLE_NONE)
-          printk("@AURORA_EVT tick=%u event=AGING pid=%d priority=%d\n",
-                 ticks, p->pid, p->priority);
+        if (p->aurora_role != AURORA_ROLE_NONE) {
+          // Copy the values now; print after p->lock is released.
+          aged = 1;
+          pid = p->pid;
+          priority = p->priority;
+        }
       }
     }
     release(&p->lock);
+
+    if (aged)
+      printk("@AURORA_EVT tick=%u event=AGING pid=%d priority=%d\n", ticks,
+             pid, priority);
   }
 }
 
@@ -550,6 +566,7 @@ aurora_register(int role, int priority)
   acquire(&p->lock);
   p->aurora_role = role;
   p->priority = priority;
+  p->base_priority = priority; // aging may lower priority, never this value
   p->wait_ticks = 0;
   release(&p->lock);
 
@@ -581,6 +598,8 @@ aurora_snapshot(uint64 user_dst)
       task->state = p->state;
       task->role = p->aurora_role;
       task->priority = p->priority;
+      task->base_priority = p->base_priority;
+      task->frozen = p->frozen;
       task->run_ticks = p->run_ticks;
       task->wait_ticks = p->wait_ticks;
       task->born_tick = p->born_tick;
