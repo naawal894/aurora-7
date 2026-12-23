@@ -53,7 +53,29 @@ struct {
   uint r; // Read index
   uint w; // Write index
   uint e; // Edit index
+  int raw;       // Nonzero: wake reader on every byte (for cockpit arrows)
+  int raw_owner; // PID that enabled raw mode; cleared if it exits
 } cons;
+
+void
+console_setraw(int on)
+{
+  acquire(&cons.lock);
+  cons.raw = on ? 1 : 0;
+  cons.raw_owner = on ? myproc()->pid : 0;
+  release(&cons.lock);
+}
+
+void
+console_exit_check(int pid)
+{
+  acquire(&cons.lock);
+  if (cons.raw && cons.raw_owner == pid) {
+    cons.raw = 0;
+    cons.raw_owner = 0;
+  }
+  release(&cons.lock);
+}
 
 //
 // user write() system calls to the console go here.
@@ -170,13 +192,16 @@ consoleintr(int c)
     if (c != 0 && cons.e - cons.r < INPUT_BUF_SIZE) {
       c = (c == '\r') ? '\n' : c;
 
-      // echo back to the user.
-      consputc(c);
+      // In raw mode, skip echo and wake consoleread() on every single byte
+      // so the cockpit receives arrow keys and single-key commands instantly.
+      if (!cons.raw)
+        consputc(c);
 
       // store for consumption by consoleread().
       cons.buf[cons.e++ % INPUT_BUF_SIZE] = c;
 
-      if (c == '\n' || c == C('D') || cons.e - cons.r == INPUT_BUF_SIZE) {
+      if (cons.raw || c == '\n' || c == C('D') ||
+          cons.e - cons.r == INPUT_BUF_SIZE) {
         // wake up consoleread() if a whole line (or end-of-file)
         // has arrived.
         cons.w = cons.e;

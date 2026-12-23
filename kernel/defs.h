@@ -21,6 +21,8 @@ void            bunpin(struct buf*);
 // console.c
 void            consoleinit(void);
 void            consoleintr(int);
+void            console_setraw(int);
+void            console_exit_check(int);
 void            consputc(int);
 
 // exec.c

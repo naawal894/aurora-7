@@ -353,6 +353,9 @@ kexit(int status)
   if (p == initproc)
     panic("init exiting");
 
+  // Restore normal cooked console input if the cockpit owner exits.
+  console_exit_check(p->pid);
+
   if (p->aurora_role != AURORA_ROLE_NONE)
     printk("@AURORA_EVT tick=%u event=EXIT pid=%d role=%d status=%d\n",
            ticks, p->pid, p->aurora_role, status);
