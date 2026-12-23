@@ -29,7 +29,8 @@ OBJS = \
   $K/sysfile.o \
   $K/kernelvec.o \
   $K/plic.o \
-  $K/virtio_disk.o
+  $K/virtio_disk.o \
+  $K/virtio_kbd.o
 
 # riscv64-unknown-elf- or riscv64-linux-gnu-
 # perhaps in /opt/riscv/bin
@@ -189,8 +190,9 @@ qemu: check-qemu-version $K/kernel fs.img
 	$(QEMU) $(QEMUOPTS)
 
 # Serial console stays in the terminal; ramfb opens a separate QEMU window.
+# virtio-keyboard lets you type straight into that window (kernel/virtio_kbd.c).
 qemu-gui: check-qemu-version $K/kernel fs.img
-	$(QEMU) $(filter-out -nographic,$(QEMUOPTS)) -serial stdio -device ramfb
+	$(QEMU) $(filter-out -nographic,$(QEMUOPTS)) -serial stdio -device ramfb -device virtio-keyboard-device,bus=virtio-mmio-bus.1
 
 .gdbinit: .gdbinit.tmpl-riscv
 	sed "s/:1234/:$(GDBPORT)/" < $^ > $@

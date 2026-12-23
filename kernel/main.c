@@ -29,6 +29,7 @@ main()
     fileinit();         // file table
     virtio_disk_init(); // emulated hard disk
     ramfb_init();       // optional QEMU framebuffer
+    virtio_kbd_init();  // optional QEMU-window keyboard
     userinit();         // first user process
 
     __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
