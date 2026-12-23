@@ -23,6 +23,7 @@ void            consoleinit(void);
 void            consoleintr(int);
 void            console_setraw(int);
 void            console_exit_check(int);
+int             console_israw(void);
 void            consputc(int);
 
 // exec.c

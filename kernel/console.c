@@ -77,6 +77,14 @@ console_exit_check(int pid)
   release(&cons.lock);
 }
 
+// Mouse clicks are only delivered while a program (the cockpit) asked for raw
+// input, so stray clicks never turn into garbage on the shell command line.
+int
+console_israw(void)
+{
+  return cons.raw;
+}
+
 //
 // user write() system calls to the console go here.
 // uses sleep() and UART interrupts.
