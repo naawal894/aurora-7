@@ -28,19 +28,21 @@ make qemu-gui CPUS=1
 ```
 
 QEMU opens a framebuffer window while its serial console remains in the
-terminal. Keys can be typed into **either** one: the QEMU window has a virtio
-keyboard (`kernel/virtio_kbd.c`) that feeds the same console input as the
-serial line, so you never need to leave the UI. Run `cockpit`, then press
-(no Enter needed):
+terminal. The window has a virtio keyboard **and mouse** (`kernel/virtio_input.c`),
+so the cockpit is used entirely inside it. Run `cockpit`, then:
 
-- Up/Down (or `w`/`s`, `j`/`u`) — select any process (the table lists **every** process, including `init`, `sh` and `cockpit`)
-- Left/Right (or `+`/`-`) — raise/lower the selected task's priority (`ship_setprio()`)
-- Space (or `f`/`r`) — `freeze()` / `thaw()` the selected task (keeps its kernel `state`, stops scheduling and aging)
-- `n` — launch a new process (`fork()` + `exec("task")`); it appears with a green **NEW** badge and is auto-selected
-- `1`–`5` — launch a new NAV/LIFE/SHLD/REPR/TELE task
-- `k` (or `x`) — `kill()` the selected task (works even if frozen; only cockpit's own tasks)
-- `e` — spawn a critical-priority repair process (non-blocking)
-- `q` — stop the cockpit and its subsystem processes
+- **Click a row** to select any process (the list shows **every** process,
+  including `init`, `sh` and `cockpit`). The mouse wheel or Up/Down also works.
+- The right panel acts on the selected process:
+  - **FREEZE / THAW** (`f` or Space): `freeze()` / `thaw()`; the kernel keeps its `state`
+  - **PRIORITY 0 1 2 3** (keys `0`–`3`, or `+`/`-`): `ship_setprio()`; 0 = critical
+  - **KILL** (`k`): `kill()`; only tasks the cockpit launched, works even if frozen
+  - System processes (`init`, `sh`, `cockpit`) show greyed-out, LOCKED controls.
+- The bottom bar **launches** a new process (`fork()` + `exec("task")`): NAV,
+  LIFE, SHLD, TELE (`n` cycles roles), or **EMERGENCY** (`e`) — a critical
+  80-tick repair task that turns the status pill red. New rows get a **NEW** badge.
+- **QUIT** (`q`) stops the cockpit and all launched tasks.
+- The status line under the buttons reports the result of every action.
 
 The monitor refreshes every five xv6 ticks and emits a terminal bell (`\a`) on
 control/emergency actions. (QEMU `virt` RISC-V has no simple PC-speaker buzzer,
@@ -96,7 +98,7 @@ Run `usertests -q` for xv6's quick regression suite.
   never calls `thaw()`.
 
 Key files: `kernel/ramfb.c`, `kernel/proc.c`, `kernel/aurora.h`,
-`kernel/sysproc.c`, `kernel/virtio_kbd.c`, `user/cockpit.c`, `user/task.c`,
+`kernel/sysproc.c`, `kernel/virtio_input.c`, `user/cockpit.c`, `user/task.c`,
 and `user/shipdemo.c`.
 
 This project builds on MIT's xv6-riscv. See `LICENSE` for copyright and
