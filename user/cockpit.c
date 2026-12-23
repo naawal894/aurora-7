@@ -1,12 +1,14 @@
-// Aurora-7 framebuffer process monitor and interactive cockpit.
-// Every metric and process state is read directly from the kernel via
-// ship_snapshot(); borders, stars, and spacecraft geometry are decorative.
+// Aurora-7 cockpit: a mouse- and keyboard-driven process manager.
+// Every number and state on screen comes from the kernel via ship_snapshot().
 //
 // Two processes cooperate:
-//   parent   - reads keys (serial terminal OR QEMU window) and runs syscalls
+//   parent   - reads input (keys, clicks, wheel) and performs the syscalls
 //   renderer - redraws the screen every 5 ticks from ship_snapshot()
-// They share the selected PID and the last status message through the tiny
-// file ckp.sel, written only when a key is pressed (never while idle).
+// They share the selection and the last status message through the tiny
+// file ckp.sel, written only when something happens (never while idle).
+//
+// Mouse clicks arrive on the console as "ESC [ M xxx yyy" (screen pixels),
+// sent by kernel/virtio_input.c while raw console mode is on.
 #include "kernel/types.h"
 #include "kernel/fcntl.h"
 #include "kernel/aurora.h"
@@ -14,34 +16,73 @@
 #include "user/user.h"
 
 #define UI_FILE "ckp.sel"
-#define MAX_KIDS 10 // keeps total processes under AURORA_MAX_TASKS (16)
-#define NEW_TICKS 100 // a process younger than this gets a NEW badge
+#define MAX_ROWS 13     // rows that fit in the process list
+#define NEW_TICKS 100   // a process younger than this gets a NEW badge
 
 // Colors
-#define BG     0x060d1b
-#define PANEL  0x0f2238
-#define HI     0x1b3f63
-#define CYAN   0x48dfff
-#define WHITE  0xdff2ff
-#define DIM    0x739ab4
-#define BLUE   0x5a7fd0
-#define GREEN  0x5df2a8
-#define RED    0xff4f6a
-#define AMBER  0xffc845
+#define BG      0x060d1b
+#define PANEL   0x0f2238
+#define PANEL2  0x16304d
+#define HI      0x1d4a75
+#define CYAN    0x48dfff
+#define WHITE   0xdff2ff
+#define DIM     0x739ab4
+#define FAINT   0x3a5570
+#define BLUE    0x5a7fd0
+#define GREEN   0x5df2a8
+#define RED     0xff4f6a
+#define AMBER   0xffc845
+
+// Process list geometry (shared by drawing and click detection).
+#define LIST_X 2
+#define LIST_W 210
+#define ROW_Y0 27
+#define ROW_H 10
+
+// Actions. Keyboard keys map to the same codes as buttons.
+#define A_FREEZE 'f'
+#define A_KILL 'k'
+#define A_EMERGENCY 'e'
+#define A_QUIT 'q'
+#define A_LAUNCH 200 // + role (1..5)
+#define A_ROW 300    // + row index
+
+// Every clickable button: one table used both to draw and to hit-test.
+struct button {
+  short x, y, w, h;
+  int action;
+  char *label;
+};
+static struct button buttons[] = {
+  {216, 58, 102, 14, A_FREEZE, "FREEZE"},
+  {216, 88, 24, 14, '0', "0"},
+  {242, 88, 24, 14, '1', "1"},
+  {268, 88, 24, 14, '2', "2"},
+  {294, 88, 24, 14, '3', "3"},
+  {216, 118, 102, 14, A_KILL, "KILL"},
+  {44, 163, 44, 14, A_LAUNCH + AURORA_ROLE_NAVIGATION, "NAV"},
+  {92, 163, 44, 14, A_LAUNCH + AURORA_ROLE_LIFE_SUPPORT, "LIFE"},
+  {140, 163, 44, 14, A_LAUNCH + AURORA_ROLE_SHIELDS, "SHLD"},
+  {188, 163, 44, 14, A_LAUNCH + AURORA_ROLE_TELEMETRY, "TELE"},
+  {236, 163, 82, 14, A_EMERGENCY, "EMERGENCY"},
+  {280, 184, 38, 13, A_QUIT, "QUIT"},
+};
+#define NBUTTONS (sizeof(buttons) / sizeof(buttons[0]))
 
 // What the parent tells the renderer.
 struct ui {
+  int owner;    // PID of the cockpit parent (its children are our tasks)
   int sel;      // selected PID
   uint color;   // message color
-  char msg[44]; // last action, e.g. "LAUNCHED NAV TASK PID 9"
+  char msg[44]; // last action, e.g. "LAUNCHED NAV PID 9"
 };
 
 static uint frame[FB_PIXELS];
 static struct aurora_snapshot snap;
 static struct ui ui;
 
-// 5x7 font: 0-9, A-Z, then / > - : . +  (lowercase is drawn as uppercase).
-static const uchar font[42][7] = {
+// 5x7 font: 0-9, A-Z, then / > - : . + = (lowercase is drawn as uppercase).
+static const uchar font[43][7] = {
  {14,17,19,21,25,17,14},{4,12,4,4,4,4,14},{14,17,1,2,4,8,31},
  {30,1,1,14,1,1,30},{2,6,10,18,31,2,2},{31,16,16,30,1,1,30},
  {14,16,16,30,17,17,14},{31,1,2,4,8,8,8},{14,17,17,14,17,17,14},
@@ -56,8 +97,10 @@ static const uchar font[42][7] = {
  {17,17,17,17,17,10,4},{17,17,17,21,21,21,10},{17,17,10,4,10,17,17},
  {17,17,10,4,4,4,4},{31,1,2,4,8,16,31},
  {1,2,2,4,8,8,16},{16,8,4,2,4,8,16},{0,0,0,31,0,0,0},
- {0,4,0,0,0,4,0},{0,0,0,0,0,12,12},{0,4,4,31,4,4,0}
+ {0,4,0,0,0,4,0},{0,0,0,0,0,12,12},{0,4,4,31,4,4,0},{0,0,31,0,31,0,0}
 };
+
+// ------------------------------------------------------------ drawing kit
 
 static void
 rect(int x, int y, int w, int h, uint color)
@@ -68,11 +111,21 @@ rect(int x, int y, int w, int h, uint color)
         frame[yy * FB_WIDTH + xx] = color;
 }
 
+// 1-pixel outline
+static void
+box(int x, int y, int w, int h, uint color)
+{
+  rect(x, y, w, 1, color);
+  rect(x, y + h - 1, w, 1, color);
+  rect(x, y, 1, h, color);
+  rect(x + w - 1, y, 1, h, color);
+}
+
 // Draw at most max characters (max <= 0 means no limit).
 static void
 textn(int x, int y, const char *s, int max, uint color)
 {
-  static const char extra[] = "/>-:.+";
+  static const char extra[] = "/>-:.+=";
   for (int n = 0; *s && (max <= 0 || n < max); s++, n++, x += 6) {
     char c = *s >= 'a' && *s <= 'z' ? *s - 'a' + 'A' : *s;
     int index = c >= '0' && c <= '9' ? c - '0' :
@@ -95,8 +148,8 @@ text(int x, int y, const char *s, uint color)
   textn(x, y, s, 0, color);
 }
 
-// Write n as decimal into buf; returns the number of digits.
-static int
+// Write n as decimal into buf.
+static void
 utoa(uint n, char *buf)
 {
   char tmp[12];
@@ -105,7 +158,6 @@ utoa(uint n, char *buf)
   while (i > 0)
     buf[j++] = tmp[--i];
   buf[j] = 0;
-  return j;
 }
 
 static void
@@ -115,6 +167,18 @@ number(int x, int y, uint n, uint color)
   utoa(n, buf);
   text(x, y, buf, color);
 }
+
+// A filled button with a centered label.
+static void
+button(struct button *b, char *label, uint fill, uint color)
+{
+  rect(b->x, b->y, b->w, b->h, fill);
+  box(b->x, b->y, b->w, b->h, color);
+  int tw = strlen(label) * 6 - 1;
+  text(b->x + (b->w - tw) / 2, b->y + (b->h - 7) / 2, label, color);
+}
+
+// ------------------------------------------------------------ task helpers
 
 static char *
 role_name(int r)
@@ -151,6 +215,21 @@ find_task(int pid)
   return 0;
 }
 
+// The kernel refuses to freeze or re-prioritise these.
+static int
+is_protected(struct aurora_task_info *p)
+{
+  return p->pid == 1 || strcmp(p->name, "sh") == 0 ||
+         strcmp(p->name, "cockpit") == 0;
+}
+
+// Our own tasks: children of the cockpit parent that are not the renderer.
+static int
+is_ours(struct aurora_task_info *p)
+{
+  return p->parent_pid == ui.owner && strcmp(p->name, "cockpit") != 0;
+}
+
 // ---------------------------------------------------------------- renderer
 
 static void
@@ -165,134 +244,166 @@ load_ui(void)
   close(fd);
 }
 
-// Left panel: everything about the selected process.
 static void
-draw_details(void)
+draw_header(void)
+{
+  int emergency = 0;
+  for (int i = 0; i < snap.task_count; i++)
+    if (snap.tasks[i].role == AURORA_ROLE_REPAIR && snap.tasks[i].state != 5)
+      emergency = 1;
+
+  rect(0, 0, FB_WIDTH, 14, PANEL);
+  rect(0, 14, FB_WIDTH, 1, CYAN);
+  text(6, 4, "AURORA-7 MISSION CONTROL", CYAN);
+  text(164, 4, "TICK", DIM);
+  number(192, 4, snap.ticks, WHITE);
+  // Ship status pill: red while a REPAIR task is alive.
+  rect(244, 2, 72, 11, emergency ? 0x521828 : 0x103830);
+  text(emergency ? 253 : 259, 4, emergency ? "REPAIR ON" : "NOMINAL",
+       emergency ? RED : GREEN);
+}
+
+// Left: every process in the kernel. Click a row to select it.
+static void
+draw_list(void)
+{
+  uint max_run = 1;
+  for (int i = 0; i < snap.task_count; i++)
+    if (snap.tasks[i].run_ticks > max_run)
+      max_run = snap.tasks[i].run_ticks;
+
+  text(6, 18, "PID", DIM);
+  text(28, 18, "NAME", DIM);
+  text(74, 18, "ROLE", DIM);
+  text(102, 18, "STATE", DIM);
+  text(142, 18, "PRI", DIM);
+  text(164, 18, "CPU", DIM);
+  rect(LIST_X, 25, LIST_W, 1, FAINT);
+
+  for (int i = 0; i < snap.task_count && i < MAX_ROWS; i++) {
+    struct aurora_task_info *p = &snap.tasks[i];
+    int y = ROW_Y0 + i * ROW_H;
+    int sel = p->pid == ui.sel;
+    int sys = p->role == AURORA_ROLE_NONE;
+
+    if (sel) {
+      rect(LIST_X, y, LIST_W, ROW_H - 1, HI);
+      rect(LIST_X, y, 2, ROW_H - 1, CYAN); // accent bar
+    } else if (i & 1) {
+      rect(LIST_X, y, LIST_W, ROW_H - 1, PANEL);
+    }
+
+    int ty = y + 1;
+    number(6, ty, p->pid, sel ? CYAN : WHITE);
+    textn(28, ty, p->name, 7, sys ? DIM : WHITE);
+    text(74, ty, role_name(p->role), sys ? FAINT : CYAN);
+    text(102, ty, state_name(p), state_color(p));
+    // Effective priority turns amber while aging has promoted it.
+    number(142, ty, p->priority, p->priority < p->base_priority ? AMBER : WHITE);
+    text(148, ty, "/", FAINT);
+    number(154, ty, p->base_priority, DIM);
+
+    int bw = (int)((p->run_ticks * 22) / max_run);
+    rect(164, ty + 1, 22, 5, 0x152c44);
+    if (bw > 0)
+      rect(164, ty + 1, bw, 5, p->frozen ? AMBER : p->priority == 0 ? RED : GREEN);
+
+    if (snap.ticks - p->born_tick < NEW_TICKS)
+      text(191, ty, "NEW", GREEN);
+  }
+}
+
+// Right: the selected process and everything you can do to it.
+static void
+draw_panel(void)
 {
   struct aurora_task_info *p = find_task(ui.sel);
-  rect(4, 108, 84, 60, PANEL);
+  int ctl = p && !is_protected(p); // freeze + priority allowed?
+  int killable = p && is_ours(p);
+
+  rect(214, 15, 1, 145, FAINT);
+  text(216, 18, "SELECTED", DIM);
+  rect(216, 27, 102, 26, PANEL2);
   if (p == 0) {
-    text(8, 112, "NO SELECTION", DIM);
-    return;
+    text(220, 36, "CLICK A ROW", DIM);
+  } else {
+    textn(220, 30, p->name, 16, CYAN);
+    text(220, 40, "PID", DIM);
+    number(240, 40, p->pid, WHITE);
+    text(262, 40, role_name(p->role), CYAN);
+    text(292, 40, p->frozen ? "FRZ" : "", AMBER);
   }
-  textn(8, 111, p->name, 13, CYAN);
-  text(8, 120, "PID", DIM);
-  number(28, 120, p->pid, WHITE);
-  text(50, 120, "PAR", DIM);
-  number(70, 120, p->parent_pid, WHITE);
-  text(8, 129, "ROLE", DIM);
-  text(38, 129, role_name(p->role), CYAN);
-  text(8, 138, "ST", DIM);
-  text(26, 138, state_name(p), state_color(p));
-  text(8, 147, "PRI", DIM);
-  number(32, 147, p->priority, p->priority < p->base_priority ? AMBER : WHITE);
-  text(38, 147, "/", DIM);
-  number(44, 147, p->base_priority, DIM);
-  text(8, 156, "CPU", DIM);
-  number(32, 156, p->run_ticks, WHITE);
+
+  // Freeze / thaw
+  struct button *b = &buttons[0];
+  if (!ctl)
+    button(b, "FREEZE", PANEL, FAINT);
+  else if (p->frozen)
+    button(b, "THAW", 0x4a3a10, AMBER);
+  else
+    button(b, "FREEZE", PANEL2, CYAN);
+  text(b->x + 4, b->y + 4, "F", ctl ? DIM : FAINT);
+
+  // Priority: click a level. The current base level is lit.
+  text(216, 78, "PRIORITY", DIM);
+  for (int i = 0; i < 4; i++) {
+    b = &buttons[1 + i];
+    if (!ctl)
+      button(b, b->label, PANEL, FAINT);
+    else if (p->base_priority == i)
+      button(b, b->label, i == 0 ? RED : CYAN, BG);
+    else
+      button(b, b->label, PANEL2, i == 0 ? RED : CYAN);
+  }
+  text(216, 105, "CRIT", FAINT);
+  text(294, 105, "LOW", FAINT);
+
+  // Kill
+  b = &buttons[5];
+  if (killable)
+    button(b, "KILL", 0x3a1420, RED);
+  else
+    button(b, "KILL", PANEL, FAINT);
+  text(b->x + 4, b->y + 4, "K", killable ? RED : FAINT);
+
+  // Why controls are grey, or live stats.
+  if (p && is_protected(p))
+    text(216, 140, "SYSTEM - LOCKED", FAINT);
+  else if (p) {
+    text(216, 140, "CPU", DIM);
+    number(236, 140, p->run_ticks, WHITE);
+    text(270, 140, "WAIT", DIM);
+    number(296, 140, p->wait_ticks, p->wait_ticks > 40 ? AMBER : WHITE);
+    text(216, 150, "ST", DIM);
+    text(232, 150, state_name(p), state_color(p));
+  }
+}
+
+static void
+draw_footer(void)
+{
+  rect(0, 159, FB_WIDTH, 1, FAINT);
+  text(4, 166, "LAUNCH", DIM);
+  for (int i = 6; i < 10; i++)
+    button(&buttons[i], buttons[i].label, PANEL2, GREEN);
+  button(&buttons[10], "EMERGENCY", 0x3a1420, RED);
+
+  rect(0, 181, FB_WIDTH, 19, PANEL);
+  if (ui.msg[0])
+    text(4, 187, ui.msg, ui.color);
+  else
+    text(4, 187, "CLICK A TASK, THEN AN ACTION", DIM);
+  button(&buttons[11], "QUIT", PANEL2, DIM);
 }
 
 static void
 draw(void)
 {
-  int emergency = 0, frozen_cnt = 0;
-  uint max_run = 1;
-
-  for (int i = 0; i < snap.task_count; i++) {
-    struct aurora_task_info *p = &snap.tasks[i];
-    if (p->role == AURORA_ROLE_REPAIR && p->state != 5)
-      emergency = 1;
-    if (p->frozen)
-      frozen_cnt++;
-    if (p->run_ticks > max_run)
-      max_run = p->run_ticks;
-  }
-
   rect(0, 0, FB_WIDTH, FB_HEIGHT, BG);
-
-  // Header bar
-  rect(0, 0, FB_WIDTH, 19, PANEL);
-  text(8, 6, "AURORA-7 MISSION CONTROL", CYAN);
-  text(194, 6, "TICK", DIM);
-  number(222, 6, snap.ticks, WHITE);
-  text(266, 6, "FRZ", DIM);
-  number(288, 6, frozen_cnt, frozen_cnt ? AMBER : DIM);
-  rect(0, 19, FB_WIDTH, 1, CYAN);
-
-  // Ship status (driven by a live REPAIR process)
-  rect(4, 23, 84, 13, emergency ? 0x521828 : 0x103830);
-  text(9, 26, emergency ? "REPAIR ON" : "NOMINAL", emergency ? RED : GREEN);
-
-  // Decorative spacecraft with stars and an animated thruster.
-  static const uchar stars[][2] = {
-    {10,44},{22,58},{74,42},{82,60},{14,86},{78,84},{30,100},{68,98},{12,70}
-  };
-  for (int i = 0; i < 9; i++)
-    rect(stars[i][0], stars[i][1], 1, 1, (i + snap.ticks) % 3 == 0 ? WHITE : DIM);
-  for (int y = 0; y < 48; y++) {
-    int half = 2 + y / 3;
-    rect(46 - half, 40 + y, half * 2, 1, y < 28 ? 0x20507a : 0x347aa8);
-  }
-  rect(41, 55, 10, 10, CYAN);
-  rect(22, 84, 48, 3, CYAN);
-  int flame = 4 + (snap.ticks & 3);
-  rect(42, 88, 8, flame, emergency ? RED : AMBER);
-  rect(44, 88, 4, flame - 2, WHITE);
-
-  draw_details();
-
-  // Process table: every process in the kernel, not only registered ones.
-  text(94, 24, "PID", DIM);
-  text(116, 24, "NAME", DIM);
-  text(162, 24, "ROLE", DIM);
-  text(190, 24, "STATE", DIM);
-  text(230, 24, "P/B", DIM);
-  text(252, 24, "CPU", DIM);
-  rect(92, 33, 224, 1, DIM);
-
-  for (int i = 0; i < snap.task_count && i < 13; i++) {
-    struct aurora_task_info *p = &snap.tasks[i];
-    int y = 36 + i * 9;
-    int sel = p->pid == ui.sel;
-    int sys = p->role == AURORA_ROLE_NONE; // init, sh, cockpit, ...
-
-    if (sel) {
-      rect(90, y - 1, 228, 9, HI);
-      text(86, y, ">", CYAN);
-    } else if ((i & 1) == 0) {
-      rect(92, y - 1, 224, 9, PANEL);
-    }
-
-    number(94, y, p->pid, sel ? CYAN : WHITE);
-    textn(116, y, p->name, 7, sys ? DIM : WHITE);
-    text(162, y, role_name(p->role), sys ? DIM : CYAN);
-    text(190, y, state_name(p), state_color(p));
-    number(230, y, p->priority, p->priority < p->base_priority ? AMBER : WHITE);
-    text(236, y, "/", DIM);
-    number(242, y, p->base_priority, DIM);
-
-    // Relative CPU bar
-    int bw = (int)((p->run_ticks * 32) / max_run);
-    rect(252, y + 1, 32, 5, 0x152c44);
-    if (bw > 0)
-      rect(252, y + 1, bw, 5, p->frozen ? AMBER : p->priority == 0 ? RED : GREEN);
-
-    // Freshly created processes are easy to spot during a demo.
-    if (snap.ticks - p->born_tick < NEW_TICKS)
-      text(290, y, "NEW", GREEN);
-  }
-
-  // Status line: result of the last key press.
-  rect(92, 155, 224, 1, PANEL);
-  if (ui.msg[0])
-    text(94, 158, ui.msg, ui.color);
-  else
-    text(94, 158, "PRESS N TO LAUNCH A NEW TASK", DIM);
-
-  // Footer legend
-  rect(0, 170, FB_WIDTH, 1, PANEL);
-  text(6, 175, "ARROWS SELECT  +/- PRIORITY  SPACE FREEZE", CYAN);
-  text(6, 187, "N NEW  1-5 ROLE  K KILL  E EMERGENCY  Q QUIT", CYAN);
+  draw_header();
+  draw_list();
+  draw_panel();
+  draw_footer();
 }
 
 static void
@@ -315,8 +426,6 @@ render(void)
 
 // ------------------------------------------------------------------ parent
 
-static int children[MAX_KIDS], nkids;
-
 static void
 save_ui(void)
 {
@@ -335,8 +444,9 @@ say(uint color, char *a, int n, char *b)
   char num[12] = "";
   if (n >= 0)
     utoa(n, num);
-  for (char *parts[3] = {a, num, b}, **s = parts; s < parts + 3; s++)
-    for (char *c = *s; *c && d < end; c++)
+  char *parts[3] = {a, num, b};
+  for (int i = 0; i < 3; i++)
+    for (char *c = parts[i]; *c && d < end; c++)
       *d++ = *c;
   *d = 0;
   ui.color = color;
@@ -344,83 +454,67 @@ say(uint color, char *a, int n, char *b)
   printf("\a%s\n", ui.msg); // \a = terminal bell as an audio cue
 }
 
-static int
-is_child(int pid)
-{
-  for (int i = 0; i < nkids; i++)
-    if (children[i] == pid)
-      return 1;
-  return 0;
-}
-
-static void
-forget(int pid)
-{
-  for (int i = 0; i < nkids; i++)
-    if (children[i] == pid)
-      children[i] = children[--nkids];
-}
-
-// fork() + exec("task") : a brand-new process running a program from disk.
-static int
-spawn(int role, int priority, char *ticks)
-{
-  if (nkids >= MAX_KIDS) {
-    say(RED, "TASK LIMIT REACHED", -1, "");
-    return -1;
-  }
-  char r[2] = {'0' + role, 0}, p[2] = {'0' + priority, 0};
-  char *argv[] = {"task", r, p, ticks, 0};
-  int pid = fork();
-  if (pid == 0) {
-    exec("task", argv);
-    fprintf(2, "cockpit: exec task failed\n");
-    exit(1);
-  }
-  if (pid > 0)
-    children[nkids++] = pid;
-  return pid;
-}
-
-// Collect finished children. wait() cannot block here because we only call
+// Collect finished tasks. wait() cannot block here because we only call
 // it for children the snapshot already shows as ZOMBIE.
 static void
 reap_zombies(void)
 {
   ship_snapshot(&snap);
   for (int i = 0; i < snap.task_count; i++)
-    if (snap.tasks[i].state == 5 && is_child(snap.tasks[i].pid))
-      forget(wait(0));
+    if (snap.tasks[i].state == 5 && snap.tasks[i].parent_pid == ui.owner)
+      wait(0);
 }
 
-// Read one key in raw mode, translating ANSI arrow escapes:
-// 'U'=up, 'D'=down, 'L'=left, 'R'=right, otherwise the ASCII key.
+static int click_x, click_y;
+
+// Read one input event in raw mode. Returns 'U' 'D' 'L' 'R' for arrows,
+// 'C' for a mouse click (position in click_x/click_y), else the ASCII key.
 static int
 read_key(void)
 {
   char c;
   if (read(0, &c, 1) != 1)
     return -1;
-  if (c == 27) { // ESC [ A/B/C/D
-    char seq[2];
-    if (read(0, &seq[0], 1) != 1 || seq[0] != '[')
-      return 27;
-    if (read(0, &seq[1], 1) != 1)
-      return 27;
-    if (seq[1] == 'A') return 'U';
-    if (seq[1] == 'B') return 'D';
-    if (seq[1] == 'C') return 'R';
-    if (seq[1] == 'D') return 'L';
-    return 0;
+  if (c != 27)
+    return c;
+  char s[8];
+  if (read(0, &s[0], 1) != 1 || s[0] != '[' || read(0, &s[1], 1) != 1)
+    return 27;
+  if (s[1] == 'A') return 'U';
+  if (s[1] == 'B') return 'D';
+  if (s[1] == 'C') return 'R';
+  if (s[1] == 'D') return 'L';
+  if (s[1] == 'M') { // mouse: ESC [ M xxx yyy
+    for (int i = 0; i < 6; i++)
+      if (read(0, &s[i < 3 ? i : i - 3 + 4], 1) != 1)
+        return 0;
+    click_x = (s[0] - '0') * 100 + (s[1] - '0') * 10 + (s[2] - '0');
+    click_y = (s[4] - '0') * 100 + (s[5] - '0') * 10 + (s[6] - '0');
+    return 'C';
   }
-  return c;
+  return 0;
+}
+
+// Map a click to an action code (0 = nothing).
+static int
+hit(int x, int y)
+{
+  for (int i = 0; i < NBUTTONS; i++) {
+    struct button *b = &buttons[i];
+    if (x >= b->x && x < b->x + b->w && y >= b->y && y < b->y + b->h)
+      return b->action;
+  }
+  if (x >= LIST_X && x < LIST_X + LIST_W && y >= ROW_Y0 &&
+      y < ROW_Y0 + MAX_ROWS * ROW_H)
+    return A_ROW + (y - ROW_Y0) / ROW_H;
+  return 0;
 }
 
 static void
 select_step(int step)
 {
   ship_snapshot(&snap);
-  int n = snap.task_count, idx = 0;
+  int n = snap.task_count < MAX_ROWS ? snap.task_count : MAX_ROWS, idx = 0;
   if (n == 0)
     return;
   for (int i = 0; i < n; i++)
@@ -431,29 +525,43 @@ select_step(int step)
 }
 
 static void
-launch(int role, int priority, char *ticks, char *what)
+launch(int role, int priority, char *ticks)
 {
-  int pid = spawn(role, priority, ticks);
-  if (pid > 0) {
-    ui.sel = pid;
-    say(GREEN, what, pid, "");
+  ship_snapshot(&snap);
+  if (snap.task_count >= MAX_ROWS) {
+    say(RED, "TASK LIMIT REACHED - KILL ONE FIRST", -1, "");
+    return;
   }
+  char r[2] = {'0' + role, 0}, p[2] = {'0' + priority, 0};
+  char *argv[] = {"task", r, p, ticks, 0};
+  int pid = fork();
+  if (pid == 0) {
+    exec("task", argv); // a brand-new program from disk
+    fprintf(2, "cockpit: exec task failed\n");
+    exit(1);
+  }
+  if (pid < 0) {
+    say(RED, "FORK FAILED", -1, "");
+    return;
+  }
+  ui.sel = pid;
+  say(GREEN, "LAUNCHED NEW PROCESS PID ", pid, role == AURORA_ROLE_REPAIR ?
+      " - REPAIR" : "");
 }
 
 static void
-change_priority(int delta)
+set_priority(int pri)
 {
+  if (pri < AURORA_PRIORITY_CRITICAL || pri > AURORA_PRIORITY_MAX)
+    return;
   ship_snapshot(&snap);
   struct aurora_task_info *t = find_task(ui.sel);
-  if (t == 0)
-    return;
-  int pri = t->base_priority + delta;
-  if (pri < AURORA_PRIORITY_CRITICAL || pri > AURORA_PRIORITY_MAX)
-    say(AMBER, "PRIORITY ALREADY AT LIMIT", -1, "");
+  if (t && is_protected(t))
+    say(RED, "LOCKED - SYSTEM PROCESS PID ", ui.sel, "");
   else if (ship_setprio(ui.sel, pri) == 0)
-    say(GREEN, "PRIORITY SET TO ", pri, "");
+    say(GREEN, "PRIORITY SET TO ", pri, pri == 0 ? " - CRITICAL" : "");
   else
-    say(RED, "KERNEL REFUSED PRIO PID ", ui.sel, "");
+    say(RED, "LOCKED - CANNOT CHANGE PID ", ui.sel, "");
 }
 
 static void
@@ -467,35 +575,66 @@ toggle_freeze(void)
     if (thaw(ui.sel) == 0)
       say(GREEN, "THAWED PID ", ui.sel, "");
     else
-      say(RED, "KERNEL REFUSED THAW PID ", ui.sel, "");
+      say(RED, "CANNOT THAW PID ", ui.sel, "");
   } else {
     if (freeze(ui.sel) == 0)
       say(AMBER, "FROZE PID ", ui.sel, "");
     else
-      say(RED, "KERNEL REFUSED FREEZE PID ", ui.sel, "");
+      say(RED, "LOCKED - CANNOT FREEZE PID ", ui.sel, "");
   }
 }
 
 static void
 kill_selected(void)
 {
+  ship_snapshot(&snap);
+  struct aurora_task_info *t = find_task(ui.sel);
   int pid = ui.sel;
   // Only our own tasks: killing init or sh would break the system.
-  if (!is_child(pid)) {
-    say(RED, "CAN ONLY KILL COCKPIT TASKS", -1, "");
+  if (t == 0 || !is_ours(t)) {
+    say(RED, "ONLY LAUNCHED TASKS CAN BE KILLED", -1, "");
     return;
   }
   if (kill(pid) < 0)
     return;
   // Wait until that child is gone (kill also wakes frozen tasks).
   int w;
-  while ((w = wait(0)) >= 0) {
-    forget(w);
-    if (w == pid)
-      break;
-  }
+  while ((w = wait(0)) >= 0 && w != pid)
+    ;
   select_step(0);
   say(RED, "KILLED PID ", pid, "");
+}
+
+// Run one action. Returns 0 when the cockpit should quit.
+static int
+act(int a, int *next_role)
+{
+  if (a >= A_ROW) {
+    ship_snapshot(&snap);
+    int row = a - A_ROW;
+    if (row < snap.task_count) {
+      ui.sel = snap.tasks[row].pid;
+      save_ui();
+    }
+  } else if (a >= A_LAUNCH) {
+    launch(a - A_LAUNCH, AURORA_PRIORITY_NORMAL, "0");
+  } else if (a >= '0' && a <= '3') {
+    set_priority(a - '0');
+  } else if (a == A_FREEZE) {
+    toggle_freeze();
+  } else if (a == A_KILL) {
+    kill_selected();
+  } else if (a == 'n') {
+    launch(*next_role, AURORA_PRIORITY_NORMAL, "0");
+    *next_role = *next_role % AURORA_ROLE_TELEMETRY + 1;
+    if (*next_role == AURORA_ROLE_REPAIR) // repair is the emergency button
+      *next_role = AURORA_ROLE_TELEMETRY;
+  } else if (a == A_EMERGENCY) {
+    launch(AURORA_ROLE_REPAIR, AURORA_PRIORITY_CRITICAL, "80");
+  } else if (a == A_QUIT) {
+    return 0;
+  }
+  return 1;
 }
 
 int
@@ -510,6 +649,7 @@ main(void)
     fprintf(2, "cockpit: framebuffer unavailable; use make qemu-gui\n");
     exit(1);
   }
+  ui.owner = getpid();
   int renderer = fork();
   if (renderer < 0) {
     fprintf(2, "cockpit: cannot start renderer\n");
@@ -523,50 +663,51 @@ main(void)
     render();
   }
   for (int i = 0; i < 4; i++)
-    spawn(roles[i], prios[i], "0");
-  ui.sel = nkids > 0 ? children[0] : 0;
+    launch(roles[i], prios[i], "0");
+  ui.msg[0] = 0; // start with the hint, not the last launch
   save_ui();
 
-  // Raw single-byte console: no Enter needed, arrows work. Keys may be typed
-  // in the terminal or directly in the QEMU window (virtio keyboard).
+  // Raw single-byte console: no Enter needed, arrows and clicks work.
   console_raw(1);
-  printf("AURORA-7 cockpit: type in the QEMU window or here (no Enter).\n");
-  printf("  arrows select, +/- priority, space freeze/thaw, n new task,\n");
-  printf("  1-5 new NAV/LIFE/SHLD/REPR/TELE, k kill, e emergency, q quit\n");
+  printf("AURORA-7 cockpit: click in the QEMU window, or use keys (no Enter):\n");
+  printf("  arrows/wheel select, f freeze/thaw, 0-3 priority, +/- adjust,\n");
+  printf("  k kill, n new task, e emergency, q quit\n");
 
   for (;;) {
     int key = read_key();
-    if (key < 0 || key == 'q' || key == 'Q')
+    if (key < 0)
       break;
     reap_zombies();
 
-    if (key == 'D' || key == 's' || key == 'j')
-      select_step(1);
-    else if (key == 'U' || key == 'w' || key == 'u')
+    int a = 0;
+    if (key == 'C')
+      a = hit(click_x, click_y);
+    else if (key == 'U' || key == 'w')
       select_step(-1);
-    else if (key == ' ' || key == 'f' || key == 'r')
-      toggle_freeze();
-    else if (key == 'L' || key == '+' || key == '=')
-      change_priority(-1); // lower number = more urgent
-    else if (key == 'R' || key == '-')
-      change_priority(1);
-    else if (key == 'k' || key == 'x')
-      kill_selected();
-    else if (key == 'n' || key == 'N') {
-      launch(next_role, AURORA_PRIORITY_NORMAL, "0", "LAUNCHED NEW TASK PID ");
-      next_role = next_role % AURORA_ROLE_TELEMETRY + 1;
-    } else if (key >= '1' && key <= '5')
-      launch(key - '0', AURORA_PRIORITY_NORMAL, "0", "LAUNCHED NEW TASK PID ");
-    else if (key == 'e')
-      launch(AURORA_ROLE_REPAIR, AURORA_PRIORITY_CRITICAL, "80",
-             "EMERGENCY REPAIR PID ");
+    else if (key == 'D' || key == 's')
+      select_step(1);
+    else if (key == ' ')
+      a = A_FREEZE;
+    else if (key == 'L' || key == '+' || key == '=' || key == 'R' || key == '-') {
+      ship_snapshot(&snap);
+      struct aurora_task_info *t = find_task(ui.sel);
+      int up = key == 'L' || key == '+' || key == '=';
+      if (t)
+        a = '0' + t->base_priority + (up ? -1 : 1);
+    } else
+      a = key >= 'A' && key <= 'Z' ? key - 'A' + 'a' : key;
+    if (a && !act(a, &next_role))
+      break;
   }
 
   console_raw(0);
   unlink(UI_FILE);
+  // Stop every task we launched, then the renderer, and reap them all.
+  ship_snapshot(&snap);
+  for (int i = 0; i < snap.task_count; i++)
+    if (snap.tasks[i].parent_pid == ui.owner && snap.tasks[i].pid != renderer)
+      kill(snap.tasks[i].pid);
   kill(renderer);
-  for (int i = 0; i < nkids; i++)
-    kill(children[i]);
   while (wait(0) >= 0)
     ;
   exit(0);
