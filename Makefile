@@ -155,6 +155,7 @@ UPROGS=\
 	$U/_sync\
 	$U/_shipdemo\
 	$U/_cockpit\
+	$U/_task\
 	$U/_auroratest\
 	$U/_schedcheck\
 
